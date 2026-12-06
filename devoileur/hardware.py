@@ -24,7 +24,9 @@ Calibration automatique
   l'origine ; les décalages des ID 2, 3, 4 (collés n'importe où) sont appris
   automatiquement quand ils sont vus en même temps que l'ID 0. L'angle est
   ensuite la moyenne de tous les marqueurs visibles, interpolé entre deux
-  images et extrapolé brièvement si tout est masqué ;
+  images. Si tout est masqué, :class:`RingOdometry` suit la rotation sur les
+  rayons ; l'écart constaté au retour d'un marqueur est réparti sur le
+  passage masqué (:class:`AngleTracker`) ;
 * nombre de rayons : profil d'intensité sur un anneau proche de la jante,
   accumulé dans le repère de la roue pendant la rotation (le décor s'efface,
   les rayons se renforcent), puis analyse de Fourier.
@@ -32,6 +34,7 @@ Calibration automatique
 
 from __future__ import annotations
 
+import bisect
 import math
 import queue
 import re
@@ -296,8 +299,96 @@ class MarkerSet:
         return circular_mean(max(groups, key=len))
 
 
+class RingOdometry:
+    """Rotation de la roue d'une image à l'autre, mesurée sur les rayons.
+
+    Sert quand tous les marqueurs sont masqués (passés derrière le cadre, la
+    main, le support...). On échantillonne un anneau de pixels proche de la
+    jante (0,80 à 0,92 R), là où les rayons défilent.
+
+    * La **différence temporelle** de deux profils successifs efface le décor
+      fixe (seul ce qui bouge reste) ; on compare deux différences
+      successives par corrélation circulaire (FFT), ce qui donne le décalage
+      angulaire d'une image à l'autre, au dixième de degré.
+    * La recherche est limitée à ±0,45 espacement de rayons autour du
+      décalage prévu (vitesse précédente) : les rayons se ressemblent tous,
+      on ne doit pas confondre un rayon avec son voisin.
+    * **Roue arrêtée** : la différence ne contient que du bruit, la
+      corrélation normalisée s'effondre (< ``MIN_QUALITY``) → rotation nulle.
+
+    Dérive mesurée sur images de synthèse avec décor très texturé : ~2° en
+    5 s, corrigée ensuite au retour d'un marqueur.
+    """
+
+    BINS = 1440                       # 0,25° par case
+    RADII = (0.80, 0.86, 0.92)        # fractions du rayon de jante
+    LOW_CUT = 12                      # harmoniques retirées (éclairage, décor large)
+    MIN_QUALITY = 0.5                 # corrélation normalisée minimale
+    WINDOW_SPACING = 0.45             # demi-fenêtre de recherche (en espacements de rayons)
+
+    def __init__(self):
+        self.n_spokes = 36
+        self.reset()
+
+    def reset(self) -> None:
+        self._maps = None
+        self._calib = None
+        self._prev = None             # profil précédent
+        self._prev_diff = None        # spectre de la différence précédente
+        self._step = 0.0              # dernier décalage (cases / image)
+        self.quality = 0.0
+
+    def _profile(self, gray: np.ndarray, c: CameraCalibration) -> np.ndarray:
+        if self._calib is not c:
+            th = np.radians(np.arange(self.BINS) * 360.0 / self.BINS)
+            f = np.array(self.RADII)[:, None] * c.rim_radius_px
+            self._maps = ((c.cx + f * np.cos(th)).astype(np.float32),
+                          (c.cy - f * np.sin(th) * c.squash).astype(np.float32))
+            self._calib = c
+            self._prev = self._prev_diff = None
+        ring = cv2.remap(gray, *self._maps, cv2.INTER_LINEAR)
+        return ring.astype(np.float64).sum(axis=0)
+
+    def update(self, gray: np.ndarray, c: CameraCalibration) -> float | None:
+        """Rotation (°, sens des angles monde) depuis l'image précédente ; None = pas encore."""
+        p = self._profile(gray, c)
+        prev, self._prev = self._prev, p
+        if prev is None:
+            return None
+        spec = np.fft.rfft(p - prev)
+        spec[:self.LOW_CUT] = 0
+        prev_spec, self._prev_diff = self._prev_diff, spec
+        if prev_spec is None:
+            return None
+        corr = np.fft.irfft(np.conj(prev_spec) * spec, n=self.BINS)
+        norm = math.sqrt(float(np.sum(np.abs(prev_spec) ** 2) * np.sum(np.abs(spec) ** 2)))
+        win = self.WINDOW_SPACING * self.BINS / max(self.n_spokes, 8)
+        cand = np.arange(math.floor(self._step - win), math.ceil(self._step + win) + 1)
+        vals = corr[cand % self.BINS]
+        i = int(np.argmax(vals))
+        shift = float(cand[i])
+        if 0 < i < len(vals) - 1:                       # sommet parabolique (sous-case)
+            y0, y1, y2 = vals[i - 1], vals[i], vals[i + 1]
+            den = y0 - 2 * y1 + y2
+            if den != 0:
+                shift += 0.5 * (y0 - y2) / den
+        self.quality = float(vals[i] * self.BINS / 2 / (norm + 1e-9))   # 1 = identiques
+        if self.quality < self.MIN_QUALITY:
+            shift = 0.0                                 # rien ne bouge (ou bruit)
+        self._step = shift
+        return shift * 360.0 / self.BINS
+
+
 class CameraWorker(threading.Thread):
-    """Capture + détection + calibration, publiés dans :attr:`latest`."""
+    """Capture + détection + calibration, publiés dans :attr:`latest`.
+
+    Angle de la roue : celui des marqueurs quand au moins un est visible
+    (« ancré ») ; sinon, estime à l'estime avec :class:`RingOdometry`
+    pendant au plus ``DEAD_RECKONING_S``. Au retour d'un marqueur, l'écart
+    accumulé est publié pour corriger rétroactivement le passage masqué.
+    """
+
+    DEAD_RECKONING_S = 6.0
 
     def __init__(self, index: int, width: int = 1920, height: int = 1080):
         super().__init__(daemon=True)
@@ -312,7 +403,13 @@ class CameraWorker(threading.Thread):
         self.fps = 0.0
         self.resolution = (0, 0)
         self.error = ""
-        self.marker_events: queue.Queue = queue.Queue()   # (t, angle ID 0)
+        # (t, angle roue, ancré par un marqueur ?, écart corrigé au retour du marqueur)
+        self.marker_events: queue.Queue = queue.Queue()
+        self.odometry = RingOdometry()
+        self.dead_reckoning = False   # angle estimé sans marqueur en ce moment
+        self.last_correction = 0.0    # dernier écart rattrapé (°), pour le journal
+        self._angle: float | None = None
+        self._anchor_t = 0.0
         self._rims: list = []
         self._stop = threading.Event()
         self._manual_center = False
@@ -396,30 +493,62 @@ class CameraWorker(threading.Thread):
             self.sensor_angle = ang if self.sensor_angle is None else \
                 (self.sensor_angle + 0.1 * float(wrap180(ang - self.sensor_angle))) % 360
         wheel = self.markers.wheel_angle(angles)
+        step = self.odometry.update(gray, c)
+        predicted = None if self._angle is None or step is None else self._angle + step
         if wheel is not None:
-            self.marker_events.put((t, wheel))
+            err = 0.0
+            if self.dead_reckoning and predicted is not None:
+                err = float(wrap180(wheel - predicted))
+                self.last_correction = err
+            self.dead_reckoning = False
+            self._angle, self._anchor_t = wheel, t
+            self.marker_events.put((t, wheel, True, err))
             if self.count_spokes:
                 self.spokes.add(gray, c, wheel)
+        elif predicted is not None and t - self._anchor_t <= self.DEAD_RECKONING_S:
+            self.dead_reckoning = True
+            self._angle = predicted % 360
+            self.marker_events.put((t, self._angle, False, 0.0))
+        else:
+            self.dead_reckoning = False
+            self._angle = None        # perdu : il faudra revoir un marqueur
 
     def stop(self) -> None:
         self._stop.set()
 
 
 class AngleTracker:
-    """Angle du marqueur ID 0 à un instant donné (interpolation / extrapolation courte)."""
+    """Angle de la roue (rayon 01) à un instant donné (interpolation / extrapolation courte).
+
+    Les points « à l'estime » (odométrie, marqueurs masqués) sont corrigés
+    après coup : au retour d'un marqueur, l'écart constaté est réparti
+    linéairement sur le passage masqué (la dérive s'accumule avec le temps).
+    """
 
     MAX_GAP_S = 0.6
 
     def __init__(self):
-        self.points: deque = deque(maxlen=12)   # (t, angle déroulé)
+        self.points: deque = deque(maxlen=200)   # (t, angle déroulé)
+        self.anchor_t: float | None = None       # dernier point donné par un marqueur
+        self.dead_reckoning = False              # le dernier point est à l'estime
 
-    def add(self, t: float, angle: float) -> None:
+    def add(self, t: float, angle: float, anchored: bool = True, correction: float = 0.0) -> None:
         if self.points:
-            prev_t, prev = self.points[-1]
-            if t <= prev_t:
+            if t <= self.points[-1][0]:
                 return
+            if anchored and correction and self.anchor_t is not None and self.dead_reckoning:
+                self._ramp(self.anchor_t, t, correction)
+            prev = self.points[-1][1]
             angle = prev + float(wrap180(angle - prev))
         self.points.append((t, angle))
+        self.dead_reckoning = not anchored
+        if anchored:
+            self.anchor_t = t
+
+    def _ramp(self, t0: float, t1: float, err: float) -> None:
+        """Ajoute err·(t−t0)/(t1−t0) aux points du passage masqué ]t0, t1[."""
+        self.points = deque(((ti, a + err * (ti - t0) / (t1 - t0)) if ti > t0 else (ti, a)
+                             for ti, a in self.points), maxlen=self.points.maxlen)
 
     def _fit(self, t: float):
         pts = [(ti, a) for ti, a in self.points if t - 1.5 <= ti][-6:]
@@ -436,10 +565,15 @@ class AngleTracker:
         if not self.points:
             return None
         # interpolation si t est encadré par deux détections, sinon droite de régression
-        pts = list(self.points)
-        for (t0, a0), (t1, a1) in zip(pts, pts[1:]):
-            if t0 <= t <= t1:
-                return (a0 + (a1 - a0) * (t - t0) / (t1 - t0)) % 360
+        pts = self.points
+        k = bisect.bisect_left([p[0] for p in pts], t)
+        if k < len(pts) and pts[k][0] == t:
+            return pts[k][1] % 360
+        if 0 < k < len(pts):
+            (t0, a0), (t1, a1) = pts[k - 1], pts[k]
+            if t1 - t0 > self.MAX_GAP_S:
+                return None           # trou trop long : la roue a pu faire n'importe quoi
+            return (a0 + (a1 - a0) * (t - t0) / (t1 - t0)) % 360
         fit = self._fit(t)
         if fit is None:
             return None
@@ -465,6 +599,7 @@ class RealBench:
 
     virtual_operator = False
     DISPLAY_ALPHA = 0.1      # lissage des tuiles capteurs (~0,1 s à 100 Hz)
+    HOLD_S = 3.0             # attente max d'une mesure prise marqueurs masqués
 
     def __init__(self, geom: WheelGeometry, config: HardwareConfig):
         self.geom, self.cfg = geom, config
@@ -479,6 +614,7 @@ class RealBench:
         self.speed = 0.0
         self._last_t: float | None = None
         self._shown: tuple | None = None
+        self._pending: deque = deque()     # (t, lat, rad) en attente d'un angle sûr
         self.messages: list[str] = []
 
     @property
@@ -498,8 +634,11 @@ class RealBench:
         """Transfère détections et calibration du fil caméra vers le suivi."""
         q = self.camera.marker_events
         while not q.empty():
-            t, ang = q.get()
-            self.tracker.add(t - self.cfg.camera_latency_s, ang)
+            t, ang, anchored, err = q.get()
+            self.tracker.add(t - self.cfg.camera_latency_s, ang, anchored, err)
+            if abs(err) >= 2.0:
+                self.messages.append(f"# ODO {err:+.1f}")
+        self.camera.odometry.n_spokes = self.geom.n_spokes
         if self.camera.sensor_angle is not None:
             self.geom.sensor_angle_deg = self.camera.sensor_angle
 
@@ -513,7 +652,6 @@ class RealBench:
         self.speed = self.tracker.speed_at(now)
         while not self.serial.events.empty():
             self.messages.append(self.serial.events.get())
-        out = []
         while not self.serial.queue.empty():
             t, lat, rad, tiles = self.serial.queue.get()
             # Affichage seulement : lissage ~0,1 s pour que les dixièmes de mm soient
@@ -524,11 +662,30 @@ class RealBench:
                 for v, p in zip(tiles, self._shown or tiles))
             self._shown = self.tile_values
             ts = t - (self.cfg.raw_lag_s if self.serial.raw_format else self.cfg.sensor_lag_s)
-            a = self.tracker.angle_at(ts)
+            self._pending.append((ts, lat, rad))
+        return self._release(now)
+
+    def _release(self, now: float) -> list[Sample]:
+        """Positionne les mesures en attente.
+
+        Une mesure prise pendant que l'angle est estimé à l'estime (marqueurs
+        masqués) est retenue jusqu'au retour d'un marqueur, qui corrige
+        rétroactivement l'angle ; au-delà de ``HOLD_S`` elle part avec l'angle
+        estimé (dérive de l'ordre du degré).
+        """
+        tr = self.tracker
+        out = []
+        while self._pending:
+            ts, lat, rad = self._pending[0]
+            hold = tr.dead_reckoning and tr.anchor_t is not None and ts > tr.anchor_t
+            if hold and now - ts < self.HOLD_S:
+                break
+            self._pending.popleft()
+            a = tr.angle_at(ts)
             phi = None if a is None else (self.geom.sensor_angle_deg - a) % 360
-            sdt = 0.0 if self._last_t is None else t - self._last_t
-            self._last_t = t
-            out.append(Sample(lat, rad, phi, abs(self.tracker.speed_at(ts)), sdt))
+            sdt = 0.0 if self._last_t is None else ts - self._last_t
+            self._last_t = ts
+            out.append(Sample(lat, rad, phi, abs(tr.speed_at(ts)), sdt))
         return out
 
     def camera_frame(self, fps: float) -> CameraFrame | None:
@@ -599,9 +756,13 @@ class RealBench:
             camera = ("recherche de la jante…", theme.WARN)
         else:
             n = len(c.markers.known)
-            camera = (f"{c.fps:.0f} ips · " + (f"roue suivie ({n} repère{'s' if n > 1 else ''})"
-                                               if self.tracked else "repère perdu"),
-                      theme.TIGHTEN if self.tracked else theme.WARN)
+            if not self.tracked:
+                txt, col = "repère perdu", theme.WARN
+            elif c.dead_reckoning:
+                txt, col = "repères masqués · suivi par les rayons", theme.ACCENT
+            else:
+                txt, col = f"roue suivie ({n} repère{'s' if n > 1 else ''})", theme.TIGHTEN
+            camera = (f"{c.fps:.0f} ips · {txt}", col)
         return {"sensors": sensors, "camera": camera, "mode": ("banc réel", theme.TIGHTEN)}
 
     def close(self) -> None:

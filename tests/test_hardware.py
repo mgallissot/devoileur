@@ -2,7 +2,10 @@
 
 import unittest
 
+import numpy as np
+
 from devoileur.hardware import INVALID, AngleTracker, ClockSync, MarkerSet, parse_line
+from devoileur.model import wrap180
 
 
 class ParseTests(unittest.TestCase):
@@ -38,9 +41,9 @@ class TrackerTests(unittest.TestCase):
     def test_interpolates_across_360(self):
         tr = AngleTracker()
         tr.add(0.0, 350.0)
-        tr.add(1.0, 10.0)                       # +20° en passant par 0°
-        self.assertAlmostEqual(tr.angle_at(0.5), 0.0, places=6)
-        self.assertAlmostEqual(tr.speed_at(1.0), 20.0, places=6)
+        tr.add(0.4, 10.0)                       # +20° en passant par 0°
+        self.assertAlmostEqual(tr.angle_at(0.2), 0.0, places=6)
+        self.assertAlmostEqual(tr.speed_at(0.4), 50.0, places=6)
 
     def test_extrapolates_briefly_then_gives_up(self):
         tr = AngleTracker()
@@ -48,6 +51,52 @@ class TrackerTests(unittest.TestCase):
             tr.add(k * 0.1, 30.0 * k * 0.1)     # 30 °/s
         self.assertAlmostEqual(tr.angle_at(0.5), 15.0, places=4)
         self.assertIsNone(tr.angle_at(2.0))
+
+    def test_no_interpolation_across_long_gap(self):
+        tr = AngleTracker()
+        tr.add(0.0, 10.0)
+        tr.add(3.0, 20.0)                       # 3 s sans rien : la roue a pu faire 2 tours
+        self.assertIsNone(tr.angle_at(1.5))
+
+    def test_dead_reckoning_corrected_when_marker_returns(self):
+        tr = AngleTracker()
+        tr.add(0.0, 0.0)                        # marqueur
+        for k in range(1, 10):                  # estime : dérive de +0,5° par image
+            tr.add(k * 0.1, 10.0 * k * 0.1 + 0.5 * k, anchored=False)
+        self.assertTrue(tr.dead_reckoning)
+        tr.add(1.0, 10.0, anchored=True, correction=-5.0)   # vrai : 10°, estimé : 15°
+        self.assertFalse(tr.dead_reckoning)
+        for k in range(1, 10):                  # tout le passage masqué est rattrapé
+            self.assertAlmostEqual(tr.angle_at(k * 0.1), k * 1.0, places=6)
+
+
+class OdometryTests(unittest.TestCase):
+    """Rotation mesurée sur les rayons, sur des images de synthèse."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PyQt5.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_follows_rotation_and_stops(self):
+        from devoileur.hardware import RingOdometry
+        from devoileur.vision import SyntheticCamera, qimage_to_gray
+        cam = SyntheticCamera(32, 270.0)
+        rng = np.random.default_rng(1)
+        # décor fixe très texturé (étagères...) + bruit de capteur
+        decor = np.repeat(rng.normal(0, 35, (1, cam.W)), cam.H, axis=0)
+        odo = RingOdometry()
+        odo.n_spokes = 32
+        fps, rot, est = 18.0, 10.0, 10.0
+        speeds = [30.0] * 25 + [0.0] * 25 + [30.0] * 15 + [4.0] * 15   # roule, arrêt, repart, lent
+        for k, v in enumerate(speeds):
+            rot += v / fps
+            img = qimage_to_gray(cam.render(rot)).astype(float) + decor + rng.normal(0, 3, decor.shape)
+            step = odo.update(np.clip(img, 0, 255).astype(np.uint8), cam.calib)
+            est += v / fps if step is None else step    # amorçage : 2 premières images
+            if 25 <= k < 50 and k > 26:
+                self.assertEqual(step, 0.0)             # arrêt : aucune rotation inventée
+        self.assertLess(abs(float(wrap180(est - rot))), 4.0)   # ~4,4 s, dont 1,4 s à l'arrêt
 
 
 class MarkerSetTests(unittest.TestCase):

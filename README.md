@@ -54,6 +54,19 @@ l'API `ArucoDetector`) et pyserial.
   * L'angle de la roue est la moyenne des marqueurs visibles qui
     s'accordent. Une fausse détection est donc écartée par vote.
   * L'ID 1 indique la position des capteurs.
+* **Marqueurs masqués** : quand tous les marqueurs passent derrière le cadre,
+  le support ou la main, l'angle est suivi **par les rayons**. Le logiciel
+  compare, d'une image à l'autre, ce qui bouge sur un anneau proche de la
+  jante : il corrèle des différences d'images, si bien que le décor fixe ne
+  compte pas.
+  * Roue arrêtée : rien n'est inventé, l'angle reste fixe.
+  * La dérive est d'environ 2° en 5 s. Au retour d'un marqueur, l'écart
+    constaté est réparti sur tout le passage masqué.
+  * Les mesures capteurs prises pendant ce passage attendent cette
+    correction, jusqu'à 3 s, avant d'entrer dans la cartographie.
+  * Ce suivi dure au plus 6 s. Au-delà, le repère est déclaré perdu.
+  * Le journal affiche les corrections de plus de 2°. Le statut caméra
+    indique « suivi par les rayons ».
 * **Calibration automatique** : la jante est trouvée par transformée de Hough
   et les capteurs sont placés grâce à l'ID 1. Un clic sur l'image corrige le
   centre du moyeu.
@@ -141,8 +154,6 @@ tests/             tests du cœur de calcul : python -m unittest
 
 1. **Calibration caméra** : ajuster une ellipse sur la trajectoire de l'ID 0
    pour corriger une caméra placée de biais.
-2. **Suivi angulaire robuste** : compter les rayons par flux optique quand le
-   marqueur est masqué, et fusionner avec la détection ArUco.
-3. **Identification du modèle** : mesurer l'effet réel de chaque correction
+2. **Identification du modèle** : mesurer l'effet réel de chaque correction
    pour ajuster le gain en mm par tour de la roue en cours.
-4. **Écran de réglages** : nombre de rayons, sens de croisement, tolérances.
+3. **Écran de réglages** : nombre de rayons, sens de croisement, tolérances.
