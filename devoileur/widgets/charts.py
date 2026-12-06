@@ -18,6 +18,8 @@ class ProfileChart(QWidget):
 
     Hachures = zones pas encore mesurées ; bande verte = tolérance ;
     pointillés = profil prévu après corrections ; triangles = actions.
+    Chaque rayon a son trait vertical (numéro en bas) et chaque marqueur
+    ArUco sa ligne verticale (étiquette en haut).
     """
 
     def __init__(self, geom: WheelGeometry, settings: Settings, parent=None):
@@ -29,9 +31,14 @@ class ProfileChart(QWidget):
         self.pred_lat = self.pred_rad = None
         self.cursor: float | None = None
         self.actions: dict[int, float] = {}
+        self.markers: dict[int, tuple[float, bool]] = {0: (0.0, True)}
         self.setMinimumHeight(200)
 
-    def set_data(self, lat, rad, pred_lat=None, pred_rad=None, cursor=None, actions=None):
+    def set_data(self, lat, rad, pred_lat=None, pred_rad=None, cursor=None, actions=None,
+                 markers=None):
+        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus."""
+        if markers:
+            self.markers = markers
         self.lat, self.rad = lat, rad
         self.pred_lat, self.pred_rad = pred_lat, pred_rad
         self.cursor = cursor
@@ -41,7 +48,7 @@ class ProfileChart(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        left, right, top, bottom = 46, 10, 16, 24
+        left, right, top, bottom = 46, 10, 34, 24
         w = self.width() - left - right
         gap = 12
         lane_h = (self.height() - top - bottom - gap) / 2
@@ -55,23 +62,45 @@ class ProfileChart(QWidget):
         for rect, name, data, pred, tol, color in lanes:
             self._lane(p, rect, name, data, pred, tol, QColor(color), xs)
 
-        # graduations des rayons
+        # rayons : trait vertical sur les deux couloirs + numéro dessous
         p.setFont(theme.num_font(10, QFont.Normal))
+        base = self.height() - bottom
+        every = 1 if w / self.geom.n_spokes >= 22 else 2
         for i, a in enumerate(self.geom.spoke_angles_deg()):
             x = xs(a)
-            col = theme.qc(theme.LEFT if self.geom.side_of(i) < 0 else theme.RIGHT, 200)
-            p.setPen(QPen(col, 1))
-            base = self.height() - bottom
+            side_col = theme.LEFT if self.geom.side_of(i) < 0 else theme.RIGHT
+            p.setPen(QPen(theme.qc(side_col, 34), 1))
+            for rect, *_ in lanes:
+                p.drawLine(QPointF(x, rect.top() + 2), QPointF(x, rect.bottom() - 2))
+            p.setPen(QPen(theme.qc(side_col, 200), 1))
             p.drawLine(QPointF(x, base + 2), QPointF(x, base + 6))
-            if i % 2 == 0 or w > 900:
+            if i % every == 0:
                 p.drawText(QRectF(x - 12, base + 6, 24, 14), Qt.AlignCenter, self.geom.label(i))
+
+        # marqueurs ArUco : ligne verticale pointillée + étiquette en haut
+        p.setFont(theme.font(9, QFont.Bold))
+        for mid, (off, seen) in sorted(self.markers.items()):
+            x = xs(off % 360)
+            col = QColor(theme.ACCENT if seen else theme.TEXT_FAINT)
+            line = QColor(col)
+            line.setAlpha(120)
+            p.setPen(QPen(line, 1.2, Qt.DashLine))
+            p.drawLine(QPointF(x, top - 4), QPointF(x, base))
+            tag = QRectF(min(max(x - 17, 2), self.width() - 36), 1, 34, 15)
+            fill = QColor(col)
+            fill.setAlpha(40)
+            p.setPen(QPen(col, 1))
+            p.setBrush(fill)
+            p.drawRoundedRect(tag, 5, 5)
+            p.setPen(col)
+            p.drawText(tag, Qt.AlignCenter, f"ID {mid}")
 
         # actions sur la ligne voile
         lane = lanes[0][0]
         for i, t in self.actions.items():
             x = xs(self.geom.spoke_angles_deg()[i])
             col = QColor(theme.TIGHTEN if t > 0 else theme.LOOSEN)
-            y = 7
+            y = 24
             tri = [QPointF(x - 5, y + 4), QPointF(x + 5, y + 4), QPointF(x, y - 4)] if t > 0 else \
                   [QPointF(x - 5, y - 4), QPointF(x + 5, y - 4), QPointF(x, y + 4)]
             p.setPen(Qt.NoPen)
@@ -108,10 +137,6 @@ class ProfileChart(QWidget):
         p.fillRect(band, theme.qc(theme.TIGHTEN, 22))
         p.setPen(QPen(theme.qc("#ffffff", 30), 1, Qt.DashLine))
         p.drawLine(QPointF(rect.left(), rect.center().y()), QPointF(rect.right(), rect.center().y()))
-        for i in range(1, 8):
-            x = rect.left() + rect.width() * i / 8
-            p.setPen(QPen(theme.qc("#ffffff", 10), 1))
-            p.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
 
         # axe Y
         p.setFont(theme.num_font(10, QFont.Normal))

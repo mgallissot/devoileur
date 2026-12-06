@@ -582,7 +582,7 @@ class MainWindow(QMainWindow):
         self.view3d.set_state(self.bench.rot_deg, lat, rad, actions, self.done,
                               cur.spoke if cur else None, markers)
         if self._frame % 2 == 0:  # le profil évolue lentement : 15 Hz
-            self.chart.set_data(lat, rad, plat, prad, phi, actions)
+            self.chart.set_data(lat, rad, plat, prad, phi, actions, markers)
         self.dial.set_state(self.bench.marker_angle, self.bench.tracked, markers)
         self.speed.set_speed(self.bench.speed, self.phase in (Phase.ROTATION, Phase.MAPPING,
                                                               Phase.VERIFY), self.bench.tracking)
