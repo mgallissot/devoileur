@@ -70,6 +70,43 @@ class TrackerTests(unittest.TestCase):
             self.assertAlmostEqual(tr.angle_at(k * 0.1), k * 1.0, places=6)
 
 
+class SensorLockTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self.tmp = Path(tempfile.mkdtemp()) / "banc.json"
+
+    def test_locks_when_stable_then_ignores_id1(self):
+        from devoileur.hardware import SensorLock
+        from devoileur.vision import CameraCalibration
+        c = CameraCalibration(1000, 550, 370, 1.0)
+        lock = SensorLock(self.tmp)
+        for k in range(SensorLock.N):
+            lock.add(271.0 + 0.2 * (k % 3 - 1), c)
+        self.assertTrue(lock.locked)
+        self.assertAlmostEqual(lock.angle, 271.0, places=1)
+        lock.add(200.0, c)                       # ID 1 masqué / faux : ignoré
+        self.assertAlmostEqual(lock.angle, 271.0, places=1)
+        # séance suivante, caméra immobile : reprise sans voir l'ID 1
+        again = SensorLock(self.tmp)
+        again.calibrated(CameraCalibration(1003, 551, 371, 1.0))
+        self.assertTrue(again.locked)
+        self.assertAlmostEqual(again.angle, 271.0, places=1)
+        # caméra déplacée : on réapprend
+        moved = SensorLock(self.tmp)
+        moved.calibrated(CameraCalibration(1100, 500, 370, 1.0))
+        self.assertFalse(moved.locked)
+
+    def test_does_not_lock_while_moving(self):
+        from devoileur.hardware import SensorLock
+        from devoileur.vision import CameraCalibration
+        c = CameraCalibration(1000, 550, 370, 1.0)
+        lock = SensorLock(self.tmp)
+        for k in range(SensorLock.N):
+            lock.add(260.0 + k * 0.5, c)         # support en cours de réglage
+        self.assertFalse(lock.locked)
+
+
 class OdometryTests(unittest.TestCase):
     """Rotation mesurée sur les rayons, sur des images de synthèse."""
 

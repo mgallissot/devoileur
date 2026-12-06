@@ -35,12 +35,14 @@ Calibration automatique
 from __future__ import annotations
 
 import bisect
+import json
 import math
 import queue
 import re
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from dataclasses import dataclass
 
 import cv2
@@ -56,6 +58,74 @@ WHEEL_MARKERS = (0, 2, 3, 4)      # tous les marqueurs collés sur la roue
 MARKER_SENSORS = 1                # sur le support des capteurs
 PLAUSIBLE_SPOKES = (20, 24, 28, 32, 36, 40, 48)
 DISPLAY_WIDTH = 800   # largeur de l'image affichée (recadrée sur la roue)
+BENCH_FILE = Path.home() / ".devoileur" / "banc.json"   # position des capteurs mémorisée
+
+
+class SensorLock:
+    """Position des capteurs dans l'image : apprise une fois, puis figée.
+
+    Les capteurs ne bougent pas : dès que l'angle de l'ID 1 est stable
+    (``N`` détections à moins de ``MAX_SPREAD_DEG`` de leur moyenne), il est
+    figé et l'ID 1 n'est plus du tout utilisé (il peut être masqué, sali ou
+    retiré). La valeur est mémorisée dans ``BENCH_FILE`` avec le centre de la
+    roue : à la séance suivante, si la caméra n'a pas bougé (centre à moins
+    de ``MAX_CENTER_SHIFT`` du rayon de jante), elle est reprise directement.
+    """
+
+    N = 30
+    MAX_SPREAD_DEG = 0.6
+    MAX_CENTER_SHIFT = 0.03
+
+    def __init__(self, path: Path | None = BENCH_FILE, fixed: float | None = None):
+        self.path = path
+        self.angle: float | None = fixed
+        self.locked = fixed is not None
+        self.source = "imposée" if self.locked else ""
+        self._samples: deque = deque(maxlen=self.N)
+        self._saved = None
+        if not self.locked and path is not None:
+            try:
+                self._saved = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self._saved = None
+
+    def calibrated(self, c: CameraCalibration) -> None:
+        """Jante trouvée : reprend la position mémorisée si la caméra n'a pas bougé."""
+        s = self._saved
+        if self.locked or not s:
+            return
+        shift = math.hypot(c.cx - s["cx"], c.cy - s["cy"]) / c.rim_radius_px
+        if shift <= self.MAX_CENTER_SHIFT and abs(c.rim_radius_px / s["r"] - 1) <= self.MAX_CENTER_SHIFT:
+            self.angle, self.locked, self.source = float(s["angle"]) % 360, True, "mémorisée"
+
+    def add(self, ang: float, c: CameraCalibration) -> None:
+        if self.locked:
+            return
+        if self.angle is None:
+            self.angle = ang
+        else:          # provisoire, lissé, en attendant d'être figé
+            self.angle = (self.angle + 0.1 * float(wrap180(ang - self.angle))) % 360
+        self._samples.append(ang)
+        if len(self._samples) == self.N:
+            mean = circular_mean(self._samples)
+            if np.max(np.abs(wrap180(np.array(self._samples) - mean))) <= self.MAX_SPREAD_DEG:
+                self.angle, self.locked, self.source = mean, True, "repérée (ID 1)"
+                self._save(c)
+
+    def unlock(self) -> None:
+        """Capteurs déplacés : on recherche l'ID 1."""
+        self.locked, self.source, self._saved = False, "", None
+        self._samples.clear()
+
+    def _save(self, c: CameraCalibration) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps({"angle": self.angle, "cx": float(c.cx), "cy": float(c.cy),
+                                             "r": float(c.rim_radius_px)}), encoding="utf-8")
+        except OSError:
+            pass
 
 
 # ======================================================================
@@ -392,13 +462,15 @@ class CameraWorker(threading.Thread):
     FALLBACK_LATENCY_S = 0.10      # retard typique d'une webcam 1080p si pas d'horodatage
     EXPOSURE_OFFSET_S = 0.0        # décalage éventuel horodatage → milieu de l'exposition
 
-    def __init__(self, index: int, width: int = 1920, height: int = 1080):
+    def __init__(self, index: int, width: int = 1920, height: int = 1080,
+                 sensor_angle: float | None = None):
         super().__init__(daemon=True)
         self.index, self.size = index, (width, height)
         self.lock = threading.Lock()
         self.latest = None            # (t, image affichée, détections, échelle)
         self.calib: CameraCalibration | None = None
-        self.sensor_angle: float | None = None
+        self.sensors = SensorLock(fixed=sensor_angle)
+        self.sensor_angle: float | None = sensor_angle
         self.spokes = SpokeCounter()
         self.markers = MarkerSet()
         self.count_spokes = True
@@ -426,6 +498,8 @@ class CameraWorker(threading.Thread):
             r = self.calib.rim_radius_px if self.calib else 300.0
             self.calib = CameraCalibration(x, y, r, 1.0)
             self._manual_center = True
+        if self.sensors.source != "imposée":
+            self.sensors.unlock()      # l'angle des capteurs dépend du centre : on le réapprend
 
     def run(self) -> None:
         cap = cv2.VideoCapture(self.index, cv2.CAP_MSMF)
@@ -508,6 +582,8 @@ class CameraWorker(threading.Thread):
             cx, cy, r = np.median(np.array(self._rims), axis=0)
             with self.lock:
                 self.calib = CameraCalibration(cx, cy, r, 1.0)
+            if len(self._rims) == 5:
+                self.sensors.calibrated(self.calib)
 
     def _filter(self, corners, ids):
         """Garde les marqueurs utiles, un seul par ID, ceux de la roue sur la roue."""
@@ -535,9 +611,9 @@ class CameraWorker(threading.Thread):
             return
         angles = {i: c.angle_of(*q.mean(axis=0)) for i, q in dets}
         if MARKER_SENSORS in angles:
-            ang = angles.pop(MARKER_SENSORS)
-            self.sensor_angle = ang if self.sensor_angle is None else \
-                (self.sensor_angle + 0.1 * float(wrap180(ang - self.sensor_angle))) % 360
+            self.sensors.add(angles.pop(MARKER_SENSORS), c)   # ignoré une fois figé
+        if self.sensors.angle is not None:
+            self.sensor_angle = self.sensors.angle
         wheel = self.markers.wheel_angle(angles)
         step = self.odometry.update(gray, c)
         predicted = None if self._angle is None or step is None else self._angle + step
@@ -637,6 +713,7 @@ class HardwareConfig:
     camera: int = 0
     sensor_lag_s: float = 0.25        # retard du lissage du firmware v1
     raw_lag_s: float = 0.006          # firmware v2 : milieu de la mesure (~5 ms) avant l'horodatage
+    sensor_angle: float | None = None # imposée (--capteurs-angle) : l'ID 1 n'est pas recherché
 
 
 class RealBench:
@@ -650,7 +727,7 @@ class RealBench:
     def __init__(self, geom: WheelGeometry, config: HardwareConfig):
         self.geom, self.cfg = geom, config
         self.serial = SerialSensors(config.port)
-        self.camera = CameraWorker(config.camera)
+        self.camera = CameraWorker(config.camera, sensor_angle=config.sensor_angle)
         self.serial.start()
         self.camera.start()
         self.tracker = AngleTracker()
@@ -661,6 +738,7 @@ class RealBench:
         self._last_t: float | None = None
         self._shown: tuple | None = None
         self._pending: deque = deque()     # (t, lat, rad) en attente d'un angle sûr
+        self._sensors_reported = False
         self.messages: list[str] = []
 
     @property
@@ -687,6 +765,10 @@ class RealBench:
         self.camera.odometry.n_spokes = self.geom.n_spokes
         if self.camera.sensor_angle is not None:
             self.geom.sensor_angle_deg = self.camera.sensor_angle
+        lock = self.camera.sensors
+        if lock.locked and not self._sensors_reported:
+            self.messages.append(f"# CAPTEURS {lock.angle:.1f} {lock.source}")
+        self._sensors_reported = lock.locked
 
     def poll(self, dt: float, mode: str, target: float | None) -> list[Sample]:
         self._sync_camera()

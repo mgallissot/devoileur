@@ -59,6 +59,8 @@ def main(argv=None) -> int:
         geom.n_spokes = args.rayons
     if args.capteurs_angle is not None:
         geom.sensor_angle_deg = args.capteurs_angle
+        if hardware is not None:
+            hardware.sensor_angle = args.capteurs_angle   # figée : l'ID 1 n'est pas recherché
 
     win = MainWindow(hardware=hardware, seed=args.seed, geom=geom)
     if args.rayons:

@@ -406,6 +406,10 @@ class MainWindow(QMainWindow):
                 self.log("Zéro capteurs (bouton de l'Arduino)", theme.WARN)
             elif msg.startswith("# ERREUR"):
                 self.log(msg[2:], theme.LOOSEN)
+            elif msg.startswith("# CAPTEURS"):
+                _, _, ang, *src = msg.split()
+                self.log(f"Capteurs figés à {float(ang):.1f}° ({' '.join(src)}) : l'ID 1 n'est plus recherché",
+                         theme.TIGHTEN)
             elif msg.startswith("# ODO"):
                 self.log(f"Repère retrouvé : angle estimé par les rayons corrigé de "
                          f"{float(msg.split()[2]):+.1f}°", theme.ACCENT)

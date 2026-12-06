@@ -53,7 +53,13 @@ l'API `ArucoDetector`) et pyserial.
     temps que l'ID 0.
   * L'angle de la roue est la moyenne des marqueurs visibles qui
     s'accordent. Une fausse détection est donc écartée par vote.
-  * L'ID 1 indique la position des capteurs.
+  * L'ID 1 indique la position des capteurs. Dès qu'elle est stable
+    (30 détections à moins de 0,6°), elle est **figée** et l'ID 1 n'est plus
+    recherché. Elle est mémorisée dans `~/.devoileur/banc.json` avec le
+    centre de la roue, et reprise telle quelle tant que la caméra n'a pas
+    bougé.
+  * Pour la faire réapprendre : cliquer le centre du moyeu sur l'image, ou
+    supprimer ce fichier. `--capteurs-angle` l'impose.
 * **Marqueurs masqués** : quand tous les marqueurs passent derrière le cadre,
   le support ou la main, l'angle est suivi **par les rayons**. Le logiciel
   compare, d'une image à l'autre, ce qui bouge sur un anneau proche de la
