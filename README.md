@@ -89,11 +89,10 @@ double-clic pour revenir à la vue initiale.
 
 | # | Étape | Ce que fait l'opérateur | Ce que fait le logiciel |
 |---|-------|-------------------------|-------------------------|
-| 1 | Initialisation | Amène le marqueur ArUco face aux capteurs | Affiche l'écart en degrés et définit l'origine à 0° |
-| 2 | Rotation | Fait tourner la roue | Lui indique s'il va trop vite ou trop lentement, compte les rayons sur un tour |
-| 3 | Cartographie | Continue de tourner | Range chaque mesure par angle, s'arrête après ≥ 2 tours et ≥ 97 % de couverture |
-| 4 | Correction | Amène chaque rayon désigné sous les capteurs et tourne l'écrou | Calcule les actions et suit leur avancement |
-| 5 | Vérification | Refait tourner la roue | Refait la carte : si la roue est dans la tolérance, c'est fini, sinon nouvelle itération |
+| 1 | Rotation | Fait tourner la roue, à la vitesse qui garde les repères détectés | Indique si les repères sont suivis, masqués ou perdus, compte les rayons sur un tour |
+| 2 | Cartographie | Continue de tourner | Range chaque mesure par angle et continue tant que les valeurs ne sont pas sûres : incertitude du profil ≤ tolérance / 8 (≥ 3 tours, 20 au plus) |
+| 3 | Correction | Amène chaque rayon désigné sous les capteurs et tourne l'écrou | Calcule les actions et suit leur avancement |
+| 4 | Vérification | Refait tourner la roue | Refait la carte : si la roue est dans la tolérance, c'est fini, sinon nouvelle itération |
 
 ## Interface
 

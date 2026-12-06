@@ -33,7 +33,7 @@ def main(argv=None) -> int:
     parser.add_argument("--rayon-repere", choices=["gauche", "droite"], default="gauche",
                         help="côté (bride) du rayon qui porte le marqueur ID 0")
     parser.add_argument("--seed", type=int, default=7, help="graine de la roue simulée")
-    parser.add_argument("--phase", choices=[p.name.lower() for p in Phase][:5],
+    parser.add_argument("--phase", choices=[p.name.lower() for p in Phase][1:5],
                         help="démarre directement à une étape (maquette)")
     parser.add_argument("--screenshot", metavar="PNG",
                         help="enregistre une capture de la fenêtre puis quitte")
@@ -66,7 +66,7 @@ def main(argv=None) -> int:
     if args.rayons:
         win.spokes_confirmed = True
     if args.phase:
-        win.jump_to(int(Phase[args.phase.upper()]))
+        win.jump_to(int(Phase[args.phase.upper()]) - 1)
     win.show()
 
     if args.screenshot:

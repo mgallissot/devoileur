@@ -2,16 +2,18 @@
 
 Déroulé (machine à états :class:`Phase`)
 ----------------------------------------
-1. **Initialisation** — l'opérateur amène le marqueur ArUco face aux
-   capteurs ; l'angle doit être ~0° pour définir l'origine.
-2. **Rotation** — il fait tourner la roue ; on le coache sur la vitesse et
-   on compte les rayons sur un tour (ce qui permettra de suivre l'angle
-   même quand le marqueur est caché). La cartographie démarre déjà.
-3. **Cartographie** — on continue jusqu'à ``min_turns`` tours et une
-   couverture suffisante de toutes les cases angulaires.
-4. **Correction** — le solveur propose les actions ; l'opérateur amène
+Pas d'étape d'initialisation : les marqueurs ArUco donnent l'angle absolu
+de la roue (origine = rayon de l'ID 0) à tout moment.
+
+1. **Rotation** — l'opérateur fait tourner la roue, à la vitesse qui garde
+   les repères détectés ; on compte les rayons sur un tour. La cartographie
+   démarre déjà.
+2. **Cartographie** — on continue jusqu'à ce que le profil soit sûr :
+   incertitude à l'échelle d'un rayon ≤ tolérance / ``precision_ratio``
+   (au moins ``min_turns`` tours, au plus ``max_turns``).
+3. **Correction** — le solveur propose les actions ; l'opérateur amène
    chaque rayon sous les capteurs et applique la consigne.
-5. **Vérification** — nouvelle cartographie ; si hors tolérance on repart
+4. **Vérification** — nouvelle cartographie ; si hors tolérance on repart
    en correction (itération suivante), sinon la roue est terminée.
 
 Dans la maquette, un opérateur virtuel (:mod:`devoileur.simulator`) joue
@@ -59,7 +61,8 @@ class Phase(IntEnum):
     DONE = 5
 
 
-STEP_LABELS = ["Initialisation", "Rotation", "Cartographie", "Correction", "Vérification"]
+STEP_LABELS = ["Rotation", "Cartographie", "Correction", "Vérification"]
+FIRST_STEP = 1          # Phase.INIT n'est plus utilisée (angle absolu donné par les ArUco)
 
 
 class MainWindow(QMainWindow):
@@ -82,7 +85,7 @@ class MainWindow(QMainWindow):
         self._spokes_forced = hardware is None or self.geom.count_known
         self.spokes_confirmed = self._spokes_forced
 
-        self.phase = Phase.INIT
+        self.phase = Phase.ROTATION
         self.plan: CorrectionPlan | None = None
         self.iteration = 1
         self.done: set[int] = set()
@@ -100,7 +103,8 @@ class MainWindow(QMainWindow):
         self._frame = 0
 
         self._build_ui()
-        self.set_phase(Phase.INIT)
+        self.log("Nouvelle roue — faites-la tourner", theme.TEXT_DIM)
+        self.set_phase(Phase.ROTATION)
         self._last = time.perf_counter()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -280,8 +284,6 @@ class MainWindow(QMainWindow):
 
     def set_phase(self, phase: Phase) -> None:
         messages = {
-            Phase.INIT: ("Nouvelle roue — alignez le repère", theme.TEXT_DIM),
-            Phase.ROTATION: ("Origine définie sur le rayon 01", theme.ACCENT),
             Phase.MAPPING: ("Cartographie démarrée", theme.TEXT_DIM),
             Phase.VERIFY: (f"Vérification — itération {self.iteration}", theme.TEXT_DIM),
         }
@@ -307,11 +309,11 @@ class MainWindow(QMainWindow):
                                          "après la cartographie.")
         self.rejected = 0
         self.lost = 0
-        self.stepper.set_current(min(int(phase), 4), finished=phase == Phase.DONE)
+        self.stepper.set_current(min(int(phase), 4) - FIRST_STEP, finished=phase == Phase.DONE)
 
     def jump_to(self, step: int) -> None:
         """Clic sur le fil d'Ariane (maquette) : saute directement à une étape."""
-        target = Phase(step)
+        target = Phase(step + FIRST_STEP)
         if target in (Phase.CORRECTION, Phase.VERIFY) and self.plan is None:
             self._fast_forward_mapping()          # se termine en CORRECTION (ou DONE)
             if target == Phase.CORRECTION:
@@ -324,7 +326,8 @@ class MainWindow(QMainWindow):
         self.spokes_confirmed = self._spokes_forced
         self.geom.count_known = self._spokes_forced
         self.iteration = 1
-        self.set_phase(Phase.INIT)
+        self.log("Nouvelle roue — faites-la tourner", theme.TEXT_DIM)
+        self.set_phase(Phase.ROTATION)
 
     def _primary_clicked(self) -> None:
         if self.phase == Phase.INIT:
@@ -413,6 +416,10 @@ class MainWindow(QMainWindow):
             elif msg.startswith("# ODO"):
                 self.log(f"Repère retrouvé : angle estimé par les rayons corrigé de "
                          f"{float(msg.split()[2]):+.1f}°", theme.ACCENT)
+            elif msg.startswith("# SILENCE"):
+                self.log("Capteurs muets depuis 2 s : redémarrage de l'Arduino", theme.LOOSEN)
+            elif msg.startswith("# RECONNEXION"):
+                self.log("Capteurs reconnectés", theme.TIGHTEN)
             elif msg.startswith("# REINIT"):
                 self.log("Capteurs bloqués : réinitialisés par l'Arduino", theme.WARN)
             elif msg.startswith("# stats"):
@@ -479,17 +486,21 @@ class MainWindow(QMainWindow):
                 self.auto_at = None
 
         elif self.phase in (Phase.ROTATION, Phase.MAPPING, Phase.VERIFY):
-            if 2 < speed <= st.speed_reject:
+            if speed > 2:     # angle connu (repères suivis) : la mesure est bonne
                 self.map.add(phi, smp.lat_raw, smp.rad_raw)
-            elif speed > st.speed_reject:
-                self.rejected += 1
             if self.phase == Phase.ROTATION:
                 self.rotation_turns += speed * dt / 360
                 if self.rotation_turns >= 1.0 and self._confirm_spokes():
                     self.log(f"{self.geom.n_spokes} rayons comptés", theme.ACCENT)
                     self.phase = Phase.MAPPING
-                    self.stepper.set_current(int(Phase.MAPPING))
-            elif self.map.is_complete(st.min_turns, st.min_coverage):
+                    self.stepper.set_current(int(Phase.MAPPING) - FIRST_STEP)
+            elif self.map.is_complete(st.min_turns, st.min_coverage, st.precision_mm):
+                self._finish_mapping()
+            elif self.map.turns >= st.max_turns and self.map.coverage >= st.min_coverage:
+                u_lat, u_rad = self.map.uncertainty()
+                self.log(f"Précision visée non atteinte après {st.max_turns:.0f} tours "
+                         f"(±{theme.fr(u_lat, 2)} / ±{theme.fr(u_rad, 2)} mm) : on continue avec",
+                         theme.WARN)
                 self._finish_mapping()
 
         elif self.phase == Phase.CORRECTION:
@@ -568,7 +579,7 @@ class MainWindow(QMainWindow):
             self.chart.set_data(lat, rad, plat, prad, phi, actions)
         self.dial.set_state(self.bench.marker_angle, self.bench.tracked, markers)
         self.speed.set_speed(self.bench.speed, self.phase in (Phase.ROTATION, Phase.MAPPING,
-                                                              Phase.VERIFY))
+                                                              Phase.VERIFY), self.bench.tracking)
         for tile, name, value in zip((self.tile_l, self.tile_r, self.tile_s),
                                      self.bench.tile_names, self.bench.tile_values):
             tile.name = name
@@ -601,8 +612,14 @@ class MainWindow(QMainWindow):
             self.lbl_spokes.set_value("?" if est is None else str(est),
                                       "faites tourner" if est is None
                                       else f"confiance {theme.fr(conf, 1)}", theme.WARN)
+        u_lat, u_rad = self.map.uncertainty()
+        p_lat, p_rad = st.precision_mm
+        sure = u_lat <= p_lat and u_rad <= p_rad
         self.lbl_turns.set_value(theme.fr(self.map.turns, 1),
-                                 f"objectif {theme.fr(st.min_turns, 0)}", theme.TEXT_DIM)
+                                 "valeurs sûres" if sure else
+                                 ("précision…" if not np.isfinite(u_lat) else
+                                  f"±{theme.fr(max(u_lat / p_lat, u_rad / p_rad), 1)}× visé"),
+                                 theme.TIGHTEN if sure else theme.TEXT_DIM)
 
         # actions
         if self.plan is not None and in_correction:
@@ -653,14 +670,20 @@ class MainWindow(QMainWindow):
         elif self.phase in (Phase.MAPPING, Phase.VERIFY):
             title = "Cartographie du voile en cours" if self.phase == Phase.MAPPING else \
                 f"Vérification — itération {self.iteration}"
-            sub = (f"Couverture {self.map.coverage * 100:.0f} % · "
-                   f"{theme.fr(self.map.turns, 1)} / {theme.fr(st.min_turns, 0)} tours · "
-                   "continuez à tourner sans à-coups")
-            if self.rejected:
-                sub += f" · {self.rejected} mesures ignorées (trop vite)"
+            u_lat, u_rad = self.map.uncertainty()
+            p_lat, p_rad = st.precision_mm
+            prec = ("précision en cours d'estimation" if not np.isfinite(u_lat) else
+                    f"précision voile ±{theme.fr(u_lat, 2)} (visé {theme.fr(p_lat, 2)}) · "
+                    f"saut ±{theme.fr(u_rad, 2)} (visé {theme.fr(p_rad, 2)}) mm")
+            sub = (f"{theme.fr(self.map.turns, 1)} tours · couverture {self.map.coverage * 100:.0f} % · "
+                   f"{prec} · continuez à tourner")
             if self.lost:
                 sub += f" · {self.lost} sans angle (repère perdu)"
-            progress = min(self.map.coverage / st.min_coverage, self.map.turns / st.min_turns)
+            # la précision s'améliore comme 1/√tours : (visé / actuel)² avance ~linéairement
+            prec_prog = 0.0 if not np.isfinite(u_lat) else \
+                min((p_lat / max(u_lat, 1e-9)) ** 2, (p_rad / max(u_rad, 1e-9)) ** 2)
+            progress = min(self.map.coverage / st.min_coverage, self.map.turns / st.min_turns,
+                           max(prec_prog, self.map.turns / st.max_turns), 1.0)
             btn = "Reprendre la mesure"
             coach = verdict
         elif self.phase == Phase.CORRECTION:

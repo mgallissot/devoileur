@@ -126,6 +126,10 @@ class SimBench:
         """Sans objet en simulation (calibration connue)."""
 
     @property
+    def tracking(self) -> str:
+        return "marker" if self.tracked else "odo"
+
+    @property
     def wheel_markers(self) -> dict[int, tuple[float, bool]]:
         return {MARKER_ID: (0.0, self.tracked)}
 

@@ -146,34 +146,38 @@ class AngleDial(QWidget):
 
 
 class SpeedGauge(QWidget):
-    """Barre de vitesse avec zone conseillée et message de coaching."""
+    """Barre de vitesse et message de coaching.
+
+    La bonne vitesse est celle où les repères restent détectés : le message
+    dépend du suivi (``tracking``), pas d'une plage de vitesse fixe.
+    """
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self.s = settings
         self.speed = 0.0
         self.coaching = True
+        self.tracking = "marker"     # "marker" (repère vu), "odo" (rayons), "lost"
         self.setMinimumHeight(86)
 
-    def set_speed(self, deg_per_s: float, coaching: bool = True) -> None:
+    def set_speed(self, deg_per_s: float, coaching: bool = True, tracking: str = "marker") -> None:
         self.speed = abs(deg_per_s)
         self.coaching = coaching
+        self.tracking = tracking
         self.update()
 
     def verdict(self) -> tuple[str, str]:
-        """(message, couleur) adapté à la vitesse courante."""
+        """(message, couleur) adapté au suivi de la roue."""
         v = self.speed
         if not self.coaching:
             return ("Positionnement d'un rayon" if v >= 3 else "Roue immobile"), theme.TEXT_DIM
+        if self.tracking == "lost":
+            return "Repères perdus — ralentissez", theme.LOOSEN
         if v < 3:
             return "Roue immobile", theme.TEXT_DIM
-        if v < self.s.speed_min:
-            return "Un peu plus vite", theme.WARN
-        if v > self.s.speed_reject:
-            return "Beaucoup trop vite — mesures ignorées", theme.LOOSEN
-        if v > self.s.speed_max:
-            return "Trop vite — ralentissez", theme.WARN
-        return "Vitesse idéale", theme.TIGHTEN
+        if self.tracking == "odo":
+            return "Repères masqués — suivi par les rayons", theme.WARN
+        return "Repères suivis — vitesse correcte", theme.TIGHTEN
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -201,10 +205,6 @@ class SpeedGauge(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(theme.SURFACE_3))
         p.drawRoundedRect(track, 4, 4)
-        band = QRectF(x(self.s.speed_min), track.top(), x(self.s.speed_max) - x(self.s.speed_min),
-                      track.height())
-        p.setBrush(theme.qc(theme.TIGHTEN, 55))
-        p.drawRect(band)
         fill = QRectF(track.left(), track.top(), x(self.speed) - track.left(), track.height())
         p.setBrush(col)
         p.drawRoundedRect(fill, 4, 4)

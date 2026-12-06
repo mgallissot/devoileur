@@ -61,6 +61,25 @@ class MappingTests(unittest.TestCase):
 
 
 class SolverTests(unittest.TestCase):
+    def test_uncertainty_shrinks_with_turns(self):
+        geom = WheelGeometry()
+        rng = np.random.default_rng(3)
+        m = RevolutionMap(geom)
+        self.assertEqual(m.uncertainty()[0], float("inf"))
+        res = []
+        for turn in range(16):
+            for phi in np.arange(0, 360, 0.5):            # 720 mesures par tour
+                m.add(phi, np.sin(np.radians(phi)) + rng.normal(0, 1.0),
+                      rng.normal(0, 2.0))
+            res.append(m.uncertainty())
+        noise_lat, noise_rad = m.noise()
+        self.assertAlmostEqual(noise_lat, 1.0, delta=0.1)   # écart-type des capteurs retrouvé
+        self.assertAlmostEqual(noise_rad, 2.0, delta=0.2)
+        # 1/√tours : 4× plus de tours → 2× plus précis
+        self.assertAlmostEqual(res[3][0] / res[15][0], 2.0, delta=0.2)
+        self.assertTrue(m.is_complete(3, 0.97, (0.1, 0.2)))
+        self.assertFalse(m.is_complete(3, 0.97, (0.01, 0.2)))
+
     def test_format_turns(self):
         self.assertEqual(format_turns(0.25), "¼ tour")
         self.assertEqual(format_turns(-1.125), "1 ⅛ tour")

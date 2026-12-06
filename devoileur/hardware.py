@@ -176,7 +176,17 @@ class ClockSync:
 
 
 class SerialSensors(threading.Thread):
-    """Lecture continue du port série ; les mesures arrivent dans :attr:`queue`."""
+    """Lecture continue du port série ; les mesures arrivent dans :attr:`queue`.
+
+    Chien de garde : si plus aucune mesure n'arrive pendant ``SILENCE_S``
+    (bus I2C bloqué que le firmware n'a pas su relancer, Arduino figé...),
+    le port est refermé puis rouvert, ce qui **redémarre l'Arduino** (signal
+    DTR) et donc réinitialise les capteurs. Même chose si le câble est
+    débranché : on réessaie chaque seconde. Messages « # SILENCE » et
+    « # RECONNEXION » pour le journal.
+    """
+
+    SILENCE_S = 2.0
 
     def __init__(self, port: str, baud: int = 115200):
         super().__init__(daemon=True)
@@ -192,47 +202,69 @@ class SerialSensors(threading.Thread):
 
     def run(self) -> None:
         import serial
-        try:
-            ser = serial.Serial(self.port, self.baud, timeout=0.5)
-        except Exception as exc:  # noqa: BLE001 — affiché tel quel à l'opérateur
-            self.error = str(exc)
-            return
-        self.connected = True
+        first = True
+        while not self._stop.is_set():
+            try:
+                ser = serial.Serial(self.port, self.baud, timeout=0.5)
+            except Exception as exc:  # noqa: BLE001 — affiché tel quel à l'opérateur
+                self.error, self.connected = str(exc), False
+                self._stop.wait(1.0)
+                continue
+            self.error = ""
+            if not first:
+                self.events.put("# RECONNEXION")
+            first = False
+            self.connected = True
+            with ser:
+                self._read(ser)
+            self.connected = False
+            self.rate = 0.0
+
+    def _read(self, ser) -> None:
+        """Lit jusqu'à l'arrêt, une erreur du port ou un silence trop long."""
         arrivals: deque = deque(maxlen=200)
-        clock = ClockSync()
+        clock = ClockSync()                    # nouvelle horloge : l'Arduino redémarre
         t_est = None
-        with ser:
-            while not self._stop.is_set():
-                try:
-                    line = ser.readline().decode("ascii", "replace").strip()
-                except Exception as exc:  # noqa: BLE001 — câble débranché…
-                    self.error, self.connected = str(exc), False
-                    return
-                if not line:
-                    continue
-                t_arrival = time.perf_counter()
-                parsed = parse_line(line)
-                if parsed is None:
-                    self.events.put(line)        # BOUTON, « # … », « --- ZERO --- »
-                    continue
-                arrivals.append(t_arrival)
-                span = arrivals[-1] - arrivals[0]
-                if span > 0.5:
-                    self.rate = (len(arrivals) - 1) / span
-                if parsed == INVALID:
-                    self.invalid += 1
-                    continue
-                lat, rad, tiles, t_dev = parsed
-                self.raw_format = t_dev is not None
-                if t_dev is not None:
-                    t_est = clock.to_pc(t_dev, t_arrival)
-                else:
-                    # firmware v1 sans horodatage : on redate à cadence régulière
-                    # (les lignes arrivent parfois par paquets via l'USB)
-                    period = 1.0 / self.rate if self.rate > 1 else 0.045
-                    t_est = t_arrival if t_est is None else \
-                        min(t_arrival, max(t_est + period, t_arrival - 0.15))
-                self.queue.put((t_est, lat, rad, tiles))
+        last_dev = None
+        last_data = time.perf_counter() + 3.0  # le temps que l'Arduino démarre
+        while not self._stop.is_set():
+            try:
+                line = ser.readline().decode("ascii", "replace").strip()
+            except Exception as exc:  # noqa: BLE001 — câble débranché…
+                self.error = str(exc)
+                return
+            if time.perf_counter() - last_data > self.SILENCE_S:
+                self.events.put("# SILENCE")
+                return
+            if not line:
+                continue
+            t_arrival = time.perf_counter()
+            parsed = parse_line(line)
+            if parsed is None:
+                self.events.put(line)        # BOUTON, « # … », « --- ZERO --- »
+                continue
+            last_data = t_arrival
+            arrivals.append(t_arrival)
+            span = arrivals[-1] - arrivals[0]
+            if span > 0.5:
+                self.rate = (len(arrivals) - 1) / span
+            if parsed == INVALID:
+                self.invalid += 1
+                continue
+            lat, rad, tiles, t_dev = parsed
+            self.raw_format = t_dev is not None
+            if t_dev is not None:
+                if last_dev is not None and t_dev < last_dev - 1.0:
+                    clock = ClockSync()      # l'Arduino a redémarré (millis repart de 0)
+                last_dev = t_dev
+                t_est = clock.to_pc(t_dev, t_arrival)
+            else:
+                # firmware v1 sans horodatage : on redate à cadence régulière
+                # (les lignes arrivent parfois par paquets via l'USB)
+                period = 1.0 / self.rate if self.rate > 1 else 0.045
+                t_est = t_arrival if t_est is None else \
+                    min(t_arrival, max(t_est + period, t_arrival - 0.15))
+            self.queue.put((t_est, lat, rad, tiles))
 
     def stop(self) -> None:
         self._stop.set()
@@ -869,6 +901,13 @@ class RealBench:
     @property
     def markers_known(self) -> list[int]:
         return self.camera.markers.known
+
+    @property
+    def tracking(self) -> str:
+        """« marker » (repère vu), « odo » (suivi par les rayons) ou « lost »."""
+        if not self.tracked:
+            return "lost"
+        return "odo" if self.camera.dead_reckoning else "marker"
 
     @property
     def wheel_markers(self) -> dict[int, tuple[float, bool]]:

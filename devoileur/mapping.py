@@ -2,7 +2,9 @@
 
 Chaque mesure capteur est rangée dans une case angulaire (repère roue).
 On moyenne les mesures de chaque case sur plusieurs tours, ce qui lisse le
-bruit des VL6180X et permet de juger quand la carte est « sûre ».
+bruit des VL6180X et permet de juger quand la carte est « sûre » : on
+continue tant que l'incertitude du profil (à l'échelle d'un rayon) n'est pas
+assez petite devant la tolérance (:meth:`RevolutionMap.uncertainty`).
 
 Les valeurs brutes ne sont pas centrées (les capteurs ne le sont pas) :
 on retire simplement la moyenne sur le tour. Seules les *variations* le long
@@ -28,6 +30,7 @@ class RevolutionMap:
         self.sum_lat = np.zeros(n)
         self.sum_rad = np.zeros(n)
         self.sumsq_lat = np.zeros(n)
+        self.sumsq_rad = np.zeros(n)
         self.turns = 0.0
         self._last_phi: float | None = None
 
@@ -42,6 +45,7 @@ class RevolutionMap:
         self.sum_lat[b] += lat_raw
         self.sum_rad[b] += rad_raw
         self.sumsq_lat[b] += lat_raw * lat_raw
+        self.sumsq_rad[b] += rad_raw * rad_raw
         if self._last_phi is not None:
             self.turns += abs(float(wrap180(phi_deg - self._last_phi))) / 360.0
         self._last_phi = phi_deg
@@ -51,8 +55,44 @@ class RevolutionMap:
         """Part des cases ayant au moins ``min_samples`` mesures."""
         return float(np.mean(self.count >= self.min_samples))
 
-    def is_complete(self, min_turns: float, min_coverage: float) -> bool:
-        return self.turns >= min_turns and self.coverage >= min_coverage
+    def noise(self) -> tuple[float, float]:
+        """Écart-type des mesures autour de la moyenne de leur case (voile, saut), en mm.
+
+        Réunit le bruit des capteurs, l'imprécision de l'angle et ce qui ne se
+        répète pas d'un tour à l'autre.
+        """
+        used = self.count >= 2
+        dof = int(self.count[used].sum() - used.sum())
+        if dof < 10:
+            return float("inf"), float("inf")
+        n = self.count[used]
+        var_lat = (self.sumsq_lat[used] - self.sum_lat[used] ** 2 / n).sum() / dof
+        var_rad = (self.sumsq_rad[used] - self.sum_rad[used] ** 2 / n).sum() / dof
+        return float(np.sqrt(max(var_lat, 0.0))), float(np.sqrt(max(var_rad, 0.0)))
+
+    def uncertainty(self, window_deg: float = 10.0) -> tuple[float, float]:
+        """Incertitude (écart-type, mm) du profil moyenné sur ``window_deg``.
+
+        C'est l'échelle qui compte : l'effet d'un rayon s'étale sur ~1,6
+        espacement de rayons, le solveur ne voit pas les détails plus fins.
+        Diminue comme 1/√(nombre de tours).
+        """
+        s_lat, s_rad = self.noise()
+        per_window = self.count.sum() * window_deg / 360.0
+        if per_window < 1 or not np.isfinite(s_lat):
+            return float("inf"), float("inf")
+        k = 1.0 / np.sqrt(per_window)
+        return s_lat * k, s_rad * k
+
+    def is_complete(self, min_turns: float, min_coverage: float,
+                    precision: tuple[float, float] | None = None) -> bool:
+        """Assez de tours, toutes les cases vues et, si demandé, profil assez précis."""
+        if self.turns < min_turns or self.coverage < min_coverage:
+            return False
+        if precision is None:
+            return True
+        u_lat, u_rad = self.uncertainty()
+        return u_lat <= precision[0] and u_rad <= precision[1]
 
     def profiles(self):
         """Profils (voile, saut) centrés, NaN là où rien n'a été mesuré."""
