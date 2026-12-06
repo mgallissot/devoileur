@@ -736,6 +736,18 @@ class RealBench:
     def markers_known(self) -> list[int]:
         return self.camera.markers.known
 
+    @property
+    def wheel_markers(self) -> dict[int, tuple[float, bool]]:
+        """{ID : (angle dans le repère roue, visible maintenant)} des marqueurs de roue connus."""
+        latest = self.camera.latest
+        seen = {i for i, _ in latest[2]} if latest else set()
+        out = {}
+        for i in WHEEL_MARKERS:
+            off = self.camera.markers.offset(i)
+            if off is not None:
+                out[i] = (off, i in seen)
+        return out
+
     def fast_mapping(self, *_, **__):
         return []
 

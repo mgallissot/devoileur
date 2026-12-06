@@ -552,11 +552,12 @@ class MainWindow(QMainWindow):
         cur = self._current_action() if in_correction else None
 
         # vue 3D, profil, cadran
+        markers = self.bench.wheel_markers
         self.view3d.set_state(self.bench.rot_deg, lat, rad, actions, self.done,
-                              cur.spoke if cur else None)
+                              cur.spoke if cur else None, markers)
         if self._frame % 2 == 0:  # le profil évolue lentement : 15 Hz
             self.chart.set_data(lat, rad, plat, prad, phi, actions)
-        self.dial.set_state(self.bench.marker_angle, self.bench.tracked)
+        self.dial.set_state(self.bench.marker_angle, self.bench.tracked, markers)
         self.speed.set_speed(self.bench.speed, self.phase in (Phase.ROTATION, Phase.MAPPING,
                                                               Phase.VERIFY))
         for tile, name, value in zip((self.tile_l, self.tile_r, self.tile_s),
@@ -584,6 +585,9 @@ class MainWindow(QMainWindow):
             self.lbl_spokes.set_value(str(g.n_spokes), "confirmé", theme.TIGHTEN)
         else:
             est, conf = getattr(self.bench, "spoke_estimate", (None, 0.0))
+            if est is not None and est != g.n_spokes:
+                # provisoire : numéros et graduations cohérents avec ce que voit la caméra
+                g.n_spokes = est
             self.lbl_spokes.set_value("?" if est is None else str(est),
                                       "faites tourner" if est is None
                                       else f"confiance {theme.fr(conf, 1)}", theme.WARN)

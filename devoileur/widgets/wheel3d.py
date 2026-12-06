@@ -9,7 +9,8 @@ dépendance OpenGL, fonctionne partout, capture d'écran triviale) :
 * les rayons partent des deux brides du moyeu ; ceux à corriger sont
   surlignés (vert = serrer, rose = desserrer) ;
 * les trois capteurs restent fixes, la roue tourne avec l'angle mesuré ;
-* le marqueur ArUco est représenté sur le rayon 01.
+* les marqueurs ArUco sont représentés : ID 0 sur le rayon 01, les autres à
+  leur angle appris (grisés quand ils ne sont pas vus).
 
 Les primitives sont triées par profondeur (algorithme du peintre).
 Souris : glisser = orbite, molette = zoom, double-clic = vue par défaut.
@@ -41,13 +42,17 @@ class Wheel3DView(QWidget):
         self.actions: dict[int, float] = {}
         self.done: set[int] = set()
         self.current: int | None = None
+        self.markers: dict[int, tuple[float, bool]] = {0: (0.0, True)}
         self.color_scale_mm = 1.0
         self._drag = None
         self.setMinimumSize(420, 300)
         self.setCursor(Qt.OpenHandCursor)
 
     # --- API ------------------------------------------------------------------
-    def set_state(self, rot_deg, lat, rad, actions=None, done=None, current=None):
+    def set_state(self, rot_deg, lat, rad, actions=None, done=None, current=None, markers=None):
+        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus."""
+        if markers:
+            self.markers = markers
         self.rot_deg = rot_deg
         self.lat, self.rad = lat, rad
         self.actions = actions or {}
@@ -183,12 +188,14 @@ class Wheel3DView(QWidget):
         (pa, pb), dep, _ = self._project(np.array([[0, 0, -70.0], [0, 0, 55.0]]))
         prims.append((dep.mean(), "line", (pa, pb, theme.qc("#c0c7d4", 220), 4.0)))
 
-        # marqueur ArUco (sur le rayon 01, à 60 % de sa longueur)
-        ang = math.radians(self.rot_deg)
-        mk = np.array([[0.6 * R * math.cos(ang), 0.6 * R * math.sin(ang),
-                        0.4 * g.flange_left_mm + 0.6 * lat[0] * ex]])
-        pm, dm, sm = self._project(mk)
-        prims.append((dm[0] + 1, "marker", (pm[0], sm[0])))
+        # marqueurs ArUco (à 60 % du rayon ; ID 0 = rayon 01, les autres à leur angle appris)
+        for mid, (off, seen) in self.markers.items():
+            ang = math.radians(self.rot_deg + off)
+            b = g.bin_index(off)
+            mk = np.array([[0.6 * R * math.cos(ang), 0.6 * R * math.sin(ang),
+                            0.4 * g.flange_left_mm + 0.6 * lat[b] * ex]])
+            pm, dm, sm = self._project(mk)
+            prims.append((dm[0] + 1, "marker", (pm[0], sm[0], mid, seen)))
 
         # capteurs fixes + faisceaux vers la jante
         s_ang = math.radians(g.sensor_angle_deg)
@@ -265,17 +272,21 @@ class Wheel3DView(QWidget):
         p.setFont(theme.font(max(9, s * 0.95), QFont.Bold))
         p.drawText(QRectF(c.x() - s, c.y() - s, 2 * s, 2 * s), Qt.AlignCenter, name)
 
-    def _draw_marker(self, p, pos, scale):
-        s = 9 * scale / (self._f / self._dist)
+    def _draw_marker(self, p, pos, scale, mid=0, seen=True):
+        s = (9 if mid == 0 else 7) * scale / (self._f / self._dist)
         c = self._pt(pos)
-        p.setPen(QPen(QColor(theme.ACCENT), 1.5))
-        p.setBrush(QColor("#f4f4ef"))
+        p.setPen(QPen(QColor(theme.ACCENT if seen else theme.TEXT_FAINT), 1.5))
+        p.setBrush(QColor("#f4f4ef") if seen else QColor("#8b8f98"))
         p.drawRect(QRectF(c.x() - s, c.y() - s, 2 * s, 2 * s))
         p.setPen(Qt.NoPen)
         p.setBrush(QColor("#111"))
         q = s * 0.5
         for dx, dy in ((-1, -1), (1, 0), (0, 1), (-1, 1)):
             p.drawRect(QRectF(c.x() + dx * q - q / 2, c.y() + dy * q - q / 2, q, q))
+        p.setPen(QColor(theme.ACCENT if seen else theme.TEXT_FAINT))
+        p.setFont(theme.font(9, QFont.Bold))
+        p.drawText(QRectF(c.x() + s + 2, c.y() - s - 12, 40, 14), Qt.AlignLeft,
+                   "ID 0" if mid == 0 else f"ID {mid}")
 
     def _draw_floor(self, p, R):
         y0 = -R * 1.22

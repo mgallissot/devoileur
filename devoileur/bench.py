@@ -125,6 +125,10 @@ class SimBench:
     def set_center(self, x: float, y: float) -> None:
         """Sans objet en simulation (calibration connue)."""
 
+    @property
+    def wheel_markers(self) -> dict[int, tuple[float, bool]]:
+        return {MARKER_ID: (0.0, self.tracked)}
+
     def status(self):
         return {"sensors": ("simulés · 50 Hz", theme.TIGHTEN),
                 "camera": ("synthétique", theme.TIGHTEN if self.tracked else theme.WARN),

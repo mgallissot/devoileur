@@ -45,6 +45,7 @@ class SpokeAction:
     side: int
     turns: float          # + = serrer, − = desserrer
     angle_deg: float      # position du rayon dans le repère roue
+    label: str = ""       # numéro affiché à l'opérateur (« 01 »...)
 
     @property
     def tighten(self) -> bool:
@@ -139,6 +140,6 @@ def compute_plan(geom: WheelGeometry, model: InfluenceModel, lat: np.ndarray,
     plan.lat_after = predict(lat, a_lat)
     plan.rad_after = predict(rad, a_rad)
     angles = geom.spoke_angles_deg()
-    plan.actions = [SpokeAction(i, geom.side_of(i), float(x[i]), float(angles[i]))
+    plan.actions = [SpokeAction(i, geom.side_of(i), float(x[i]), float(angles[i]), geom.label(i))
                     for i in range(n) if abs(x[i]) >= quantum / 2]
     return plan

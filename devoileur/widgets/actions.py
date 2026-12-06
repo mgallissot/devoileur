@@ -49,7 +49,7 @@ class ActionRow(QWidget):
         p.drawEllipse(c, 16, 16)
         p.setPen(QColor(theme.TEXT_FAINT) if done else side)
         p.setFont(theme.num_font(14))
-        p.drawText(QRectF(c.x() - 16, c.y() - 16, 32, 32), Qt.AlignCenter, f"{a.spoke + 1:02d}")
+        p.drawText(QRectF(c.x() - 16, c.y() - 16, 32, 32), Qt.AlignCenter, a.label or f"{a.spoke + 1:02d}")
 
         # verbe + côté
         x = r.left() + 52

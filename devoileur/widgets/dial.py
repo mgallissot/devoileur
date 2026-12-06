@@ -23,11 +23,16 @@ class AngleDial(QWidget):
         self.geom, self.settings = geom, settings
         self.marker_angle = 0.0
         self.tracked = True
+        self.markers: dict[int, tuple[float, bool]] = {0: (0.0, True)}
         self.setMinimumSize(200, 200)
 
-    def set_state(self, marker_angle_deg: float, tracked: bool) -> None:
+    def set_state(self, marker_angle_deg: float, tracked: bool,
+                  markers: dict[int, tuple[float, bool]] | None = None) -> None:
+        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus."""
         self.marker_angle = marker_angle_deg
         self.tracked = tracked
+        if markers:
+            self.markers = markers
         self.update()
 
     @property
@@ -88,19 +93,30 @@ class AngleDial(QWidget):
         p.setPen(QColor(theme.TEXT_DIM))
         p.drawText(QRectF(lp.x() - 40, lp.y() - 14, 80, 12), Qt.AlignCenter, "CAPTEURS")
 
-        # marqueur ArUco
-        mp = self._pt(c, R, self.marker_angle)
-        p.save()
-        p.translate(mp)
-        p.rotate(-self.marker_angle)
-        p.setPen(QPen(arc_color, 2))
-        p.setBrush(QColor("#f4f4ef"))
-        p.drawRect(QRectF(-8, -8, 16, 16))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#111"))
-        for dx, dy in ((-4, -4), (2, -4), (-1, 1), (2, 2)):
-            p.drawRect(QRectF(dx, dy, 3, 3))
-        p.restore()
+        # marqueurs ArUco : les autres d'abord (plus petits), l'origine ID 0 par-dessus
+        p.setFont(theme.font(8, QFont.Bold))
+        for mid, (off, seen) in sorted(self.markers.items(), reverse=True):
+            ang = self.marker_angle + off
+            origin = mid == 0
+            s = 8 if origin else 6
+            mp = self._pt(c, R, ang)
+            p.save()
+            p.translate(mp)
+            p.rotate(-ang)
+            border = arc_color if origin else QColor(theme.ACCENT if seen else theme.TEXT_FAINT)
+            p.setPen(QPen(border, 2 if origin else 1.4))
+            p.setBrush(QColor("#f4f4ef") if seen or origin else QColor("#8b8f98"))
+            p.drawRect(QRectF(-s, -s, 2 * s, 2 * s))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#111"))
+            q = s / 2.7
+            for dx, dy in ((-1.1, -1.1), (0.5, -1.1), (-0.3, 0.2), (0.5, 0.5)):
+                p.drawRect(QRectF(dx * s, dy * s, q, q))
+            p.restore()
+            if not origin:            # numéro d'ID à l'intérieur du cercle
+                tp = self._pt(c, R - 22, ang)
+                p.setPen(QColor(theme.ACCENT if seen else theme.TEXT_FAINT))
+                p.drawText(QRectF(tp.x() - 10, tp.y() - 7, 20, 14), Qt.AlignCenter, str(mid))
 
         # textes centraux
         p.setPen(QColor(theme.TEXT_FAINT))

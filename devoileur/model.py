@@ -12,6 +12,8 @@ Conventions (utilisées dans tout le projet)
 * Voile (latéral) positif = la jante part vers le capteur **droit**.
 * Saut (radial) positif = bosse vers l'extérieur.
 * Rayons pairs (index 0, 2, ...) = côté gauche, impairs = côté droit.
+* Index interne des rayons dans le sens trigonométrique (comme φ), mais
+  **numéros affichés dans le sens horaire** : 01 (marqueur), 02, 03...
 
 Modèle d'influence
 ------------------
@@ -77,10 +79,14 @@ class WheelGeometry:
         """Rayon le plus proche de l'angle roue ``phi_deg``."""
         return int(round((phi_deg % 360.0) / self.spoke_spacing_deg)) % self.n_spokes
 
-    @staticmethod
-    def label(spoke: int) -> str:
-        """Numéro affiché à l'opérateur (01 = rayon du marqueur ArUco)."""
-        return f"{spoke + 1:02d}"
+    def label(self, spoke: int) -> str:
+        """Numéro affiché à l'opérateur : 01 = rayon du marqueur ArUco, puis
+        02, 03... dans le **sens horaire** vu depuis la caméra.
+
+        L'index interne ``spoke`` croît, lui, dans le sens trigonométrique
+        (comme les angles φ) : le rayon d'index 1 est donc le n° ``n``.
+        """
+        return f"{(-spoke) % self.n_spokes + 1:02d}"
 
 
 class InfluenceModel:
