@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from devoileur.mapping import RevolutionMap, peak_to_peak
+from devoileur.mechanics import RimModel
 from devoileur.model import InfluenceModel, WheelGeometry, wrap180
 from devoileur.simulator import WheelSimulator
 from devoileur.solver import compute_plan, format_turns
@@ -85,21 +86,63 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(format_turns(-1.125), "1 ⅛ tour")
 
     def test_converges_on_simulated_wheels(self):
-        """Toutes les roues simulées passent sous tolérance en ≤ 5 itérations."""
-        geom = WheelGeometry()
-        model = InfluenceModel(geom)
+        """Boucle complète (filtrage, prudence, identification) : sous tolérance en ≤ 5 itérations."""
         for seed in range(7, 12):
-            sim = WheelSimulator(geom, seed)
+            geom = WheelGeometry(n_spokes=28, flange_left_mm=-35, flange_right_mm=35)
+            model, sim = RimModel(geom), WheelSimulator(geom, seed)
+            plan, measured = None, False
             for _ in range(5):
-                lat, rad = _map_wheel(sim, geom).profiles()
-                plan = compute_plan(geom, model, lat, rad)
-                self.assertLessEqual(len(plan.actions), 10)
+                lat, rad = model.fit(*_map_wheel(sim, geom).profiles())
+                if plan is not None:
+                    x = np.zeros(geom.n_spokes)
+                    for a in plan.actions:
+                        x[a.spoke] += a.turns
+                    model.identify((plan.lat_before, plan.rad_before), (lat, rad), x)
+                    measured = True
                 if peak_to_peak(lat) <= 0.5 and peak_to_peak(rad) <= 0.6:
                     break
+                plan = compute_plan(geom, model, lat, rad, prudence=1.0 if measured else 0.7)
+                self.assertLessEqual(len(plan.actions), 10)
                 for a in plan.actions:
                     sim.apply(a.spoke, a.turns)
             else:
                 self.fail(f"roue {seed} non dévoilée")
+
+
+class MechanicsTests(unittest.TestCase):
+    def setUp(self):
+        self.geom = WheelGeometry(n_spokes=28, flange_left_mm=-35, flange_right_mm=35)
+        self.model = RimModel(self.geom)
+
+    def test_tightening_pulls_towards_flange_and_hub(self):
+        a_lat, a_rad = self.model.matrices(np.array([0.0, 360 / 28]))
+        self.assertLess(a_lat[0, 0], 0)          # rayon 0 = gauche : la jante part à gauche
+        self.assertGreater(a_lat[1, 1], 0)       # rayon 1 = droite : à droite
+        self.assertLess(a_rad[0, 0], 0)          # et vers le moyeu (saut négatif)
+
+    def test_steel_rim_orders_of_magnitude(self):
+        self.assertTrue(0.1 < self.model.lat_mm_per_turn < 1.5)
+        self.assertTrue(0.05 < self.model.rad_mm_per_turn < 0.5)
+        self.assertGreater(self.model.width_deg, 2 * self.geom.spoke_spacing_deg)   # effet latéral étalé
+
+    def test_pair_gives_pure_radial(self):
+        """Serrer une paire gauche + droite voisine : saut sans voile notable."""
+        a_lat, a_rad = self.model.matrices()
+        one, pair = np.zeros(28), np.zeros(28)
+        one[0] = 1.0
+        pair[0] = pair[1] = 1.0
+        self.assertLess(np.ptp(a_lat @ pair), 0.4 * np.ptp(a_lat @ one))   # voile en grande partie annulé
+        self.assertGreater(np.ptp(a_rad @ pair), 1.3 * np.ptp(a_rad @ one))  # saut renforcé
+
+    def test_fit_keeps_tension_shapes_and_rejects_a_seam(self):
+        a_lat, a_rad = self.model.matrices()
+        x = np.random.default_rng(0).normal(0, 1, 28)
+        true_rad = a_rad @ x
+        seam = np.zeros_like(true_rad)
+        seam[40] = 1.0                           # bosse de soudure sur une seule case (2°)
+        _, rad = self.model.fit(a_lat @ x, true_rad + seam)
+        self.assertLess(np.max(np.abs(rad - true_rad)), 0.35)   # la soudure n'est pas suivie
+        self.assertLess(np.std(rad - true_rad), 0.05)
 
 
 if __name__ == "__main__":

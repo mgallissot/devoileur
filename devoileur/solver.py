@@ -3,10 +3,20 @@
 On cherche le vecteur ``x`` (tours d'écrou par rayon, + = serrer) qui
 annule au mieux le profil mesuré, au sens des moindres carrés :
 
-    min  ‖A_lat·x + voile‖² + w²‖A_rad·x + saut‖² + λ‖x‖²
+    min  ‖(A_lat·x + voile)/tol_voile‖² + ‖(A_rad·x + saut)/tol_saut‖²
+         + μ·[(Σ x_gauche)² + (Σ x_droite)²] + λ‖x‖²
 
-Le terme λ (ridge) préfère les petites actions réparties plutôt que de gros
-tours sur un seul rayon, et rend le problème bien posé. Le résultat est
+* voile et saut sont jugés **chacun par rapport à sa tolérance** ;
+* le terme μ garde la **tension moyenne de chaque côté** : on redistribue
+  la tension (serrer ici, desserrer là) au lieu de tendre ou détendre la
+  roue, ce qui changerait aussi son déport ;
+* le terme λ (ridge) préfère les petites actions réparties plutôt que de gros
+  tours sur un seul rayon, et rend le problème bien posé.
+
+Les matrices viennent du modèle mécanique (:mod:`devoileur.mechanics`) :
+serrer un rayon tire la jante vers sa bride **et** vers le moyeu ; le solveur
+combine donc naturellement les deux côtés — paire gauche + droite au même
+endroit pour le saut, serrer d'un côté / desserrer de l'autre pour le voile. Le résultat est
 arrondi au 1/8 de tour (précision réaliste d'une clé à rayons) puis on
 recalcule le profil prévu après corrections, que l'interface affiche en
 pointillés.
@@ -20,7 +30,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .mapping import peak_to_peak
-from .model import InfluenceModel, WheelGeometry, LEFT_SIDE
+from .model import WheelGeometry, LEFT_SIDE
 
 _FRACTIONS = {1: "⅛", 2: "¼", 3: "⅜", 4: "½", 5: "⅝", 6: "¾", 7: "⅞"}
 
@@ -91,19 +101,24 @@ class CorrectionPlan:
         return peak_to_peak(self.rad_after)
 
 
-def _solve(a_lat, a_rad, lat, rad, cols, ridge, radial_weight):
+def _solve(a_lat, a_rad, lat, rad, cols, sides, ridge, balance, tol_lat, tol_rad):
     """Moindres carrés régularisés restreints aux rayons ``cols``."""
     k = len(cols)
-    a = np.vstack([a_lat[:, cols], radial_weight * a_rad[:, cols], np.sqrt(ridge) * np.eye(k)])
-    b = np.concatenate([-lat, -radial_weight * rad, np.zeros(k)])
+    al, ar = a_lat[:, cols] / tol_lat, a_rad[:, cols] / tol_rad
+    scale = float(np.mean(np.sum(al * al, axis=0) + np.sum(ar * ar, axis=0)))
+    sd = sides[cols]
+    bal = np.vstack([(sd < 0).astype(float), (sd > 0).astype(float)])
+    a = np.vstack([al, ar, np.sqrt(balance * scale) * bal, np.sqrt(ridge * scale) * np.eye(k)])
+    b = np.concatenate([-lat / tol_lat, -rad / tol_rad, np.zeros(2 + k)])
     x, *_ = np.linalg.lstsq(a, b, rcond=None)
     return x
 
 
-def compute_plan(geom: WheelGeometry, model: InfluenceModel, lat: np.ndarray,
+def compute_plan(geom: WheelGeometry, model, lat: np.ndarray,
                  rad: np.ndarray, quantum: float = 0.125, max_turns: float = 1.0,
-                 max_actions: int = 10, ridge: float = 0.02,
-                 radial_weight: float = 0.5) -> CorrectionPlan:
+                 max_actions: int = 10, ridge: float = 0.01, balance: float = 0.5,
+                 tol_lat: float = 0.5, tol_rad: float = 0.6,
+                 prudence: float = 1.0) -> CorrectionPlan:
     """Calcule les corrections à partir des profils cartographiés.
 
     Deux passes, pour rester praticable par un humain :
@@ -113,6 +128,9 @@ def compute_plan(geom: WheelGeometry, model: InfluenceModel, lat: np.ndarray,
        résout à nouveau sur ce sous-ensemble (solution parcimonieuse).
 
     Le reste du défaut est traité à l'itération suivante, après vérification.
+    ``prudence`` (< 1) ne propose qu'une fraction de la correction calculée,
+    tant que la raideur réelle de la jante n'a pas été mesurée : mieux vaut
+    rester en deçà que dépasser.
     """
     mask = np.isfinite(lat) & np.isfinite(rad)
     plan = CorrectionPlan(lat_before=lat.copy(), rad_before=rad.copy())
@@ -123,12 +141,14 @@ def compute_plan(geom: WheelGeometry, model: InfluenceModel, lat: np.ndarray,
     a_lat, a_rad = model.matrices()
     a_lat_m, a_rad_m = a_lat[mask], a_rad[mask]
     n = geom.n_spokes
-    x_all = _solve(a_lat_m, a_rad_m, lat[mask], rad[mask], np.arange(n), ridge, radial_weight)
+    sides = geom.spoke_sides()
+    args = (sides, ridge, balance, tol_lat, tol_rad)
+    x_all = prudence * _solve(a_lat_m, a_rad_m, lat[mask], rad[mask], np.arange(n), *args)
     order = np.argsort(-np.abs(x_all))
     cols = np.sort(order[:max_actions][np.abs(x_all[order[:max_actions]]) >= quantum / 2])
     x = np.zeros(n)
     if cols.size:
-        x[cols] = _solve(a_lat_m, a_rad_m, lat[mask], rad[mask], cols, ridge, radial_weight)
+        x[cols] = prudence * _solve(a_lat_m, a_rad_m, lat[mask], rad[mask], cols, *args)
     x = np.clip(np.round(x / quantum) * quantum, -max_turns, max_turns)
 
     def predict(profile, mat):

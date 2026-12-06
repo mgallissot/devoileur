@@ -7,6 +7,7 @@ Maquette (tout simulé)::
 Banc réel (Arduino + webcam)::
 
     python -m devoileur --reel [--port COM4] [--camera 0] [--rayons 36]
+                        [--rayon-repere droite] [--jante acier] [--roue avant]
 """
 
 import argparse
@@ -17,6 +18,7 @@ from PyQt5.QtWidgets import QApplication
 
 from . import theme
 from .app import MainWindow, Phase
+from .config import read_bench_file, update_bench_file
 from .model import WheelGeometry
 
 
@@ -30,8 +32,13 @@ def main(argv=None) -> int:
     parser.add_argument("--capteurs-angle", type=float, default=None,
                         help="angle des capteurs dans l'image en degrés (270 = en bas) ; "
                              "sinon donné par le marqueur ID 1")
-    parser.add_argument("--rayon-repere", choices=["gauche", "droite"], default="gauche",
-                        help="côté (bride) du rayon qui porte le marqueur ID 0")
+    parser.add_argument("--rayon-repere", choices=["gauche", "droite"], default=None,
+                        help="côté (bride) du rayon qui porte le marqueur ID 0 "
+                             "(défaut : dernier choix, modifiable dans l'interface)")
+    parser.add_argument("--jante", choices=["acier", "aluminium"], default="acier",
+                        help="matériau de la jante (modèle mécanique ; défaut acier)")
+    parser.add_argument("--roue", choices=["avant", "arriere"], default="avant",
+                        help="avant = brides symétriques ; arriere = roue déportée (défaut avant)")
     parser.add_argument("--seed", type=int, default=7, help="graine de la roue simulée")
     parser.add_argument("--phase", choices=[p.name.lower() for p in Phase][1:5],
                         help="démarre directement à une étape (maquette)")
@@ -48,7 +55,12 @@ def main(argv=None) -> int:
     app.setStyleSheet(theme.STYLESHEET)
 
     hardware = None
-    geom = WheelGeometry(first_spoke_left=args.rayon_repere == "gauche")
+    if args.rayon_repere:
+        update_bench_file(rayon_repere=args.rayon_repere)
+    side = args.rayon_repere or read_bench_file().get("rayon_repere", "gauche")
+    geom = WheelGeometry(first_spoke_left=side == "gauche")
+    if args.roue == "avant":
+        geom.flange_left_mm, geom.flange_right_mm = -35.0, 35.0
     if args.reel:
         from .hardware import HardwareConfig
         hardware = HardwareConfig(port=args.port, camera=args.camera)
@@ -62,7 +74,7 @@ def main(argv=None) -> int:
         if hardware is not None:
             hardware.sensor_angle = args.capteurs_angle   # figée : l'ID 1 n'est pas recherché
 
-    win = MainWindow(hardware=hardware, seed=args.seed, geom=geom)
+    win = MainWindow(hardware=hardware, seed=args.seed, geom=geom, rim=args.jante)
     if args.rayons:
         win.spokes_confirmed = True
     if args.phase:

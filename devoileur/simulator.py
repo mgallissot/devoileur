@@ -3,8 +3,8 @@
 Le simulateur remplace l'Arduino et la roue réelle tant que l'interface est
 en cours de mise au point. Il volontairement *imparfait* :
 
-* son modèle d'influence diffère légèrement de celui du solveur (largeur,
-  gain) — comme une vraie roue diffère du modèle ;
+* sa jante (modèle mécanique) est un peu plus souple et plus « efficace »
+  que celle supposée par le solveur — comme une vraie roue diffère du modèle ;
 * les capteurs ne sont pas centrés et sont bruités ;
 * l'opérateur virtuel tourne la roue à une vitesse irrégulière, parfois
   trop vite, pour exercer le « coach » de vitesse ;
@@ -13,7 +13,8 @@ en cours de mise au point. Il volontairement *imparfait* :
 
 import numpy as np
 
-from .model import InfluenceModel, WheelGeometry, wrap180
+from .mechanics import STEEL, RimMaterial, RimModel
+from .model import WheelGeometry, wrap180
 
 
 class WheelSimulator:
@@ -28,15 +29,15 @@ class WheelSimulator:
     def __init__(self, geom: WheelGeometry, seed: int = 7):
         self.geom = geom
         self.rng = np.random.default_rng(seed)
-        self.truth = InfluenceModel(geom, lat_mm_per_turn=1.7, rad_mm_per_turn=0.48,
-                                    width_spokes=1.8)
+        softer = RimMaterial("acier (réel)", STEEL.young_pa, STEEL.i_lat_m4 * 0.8, STEEL.i_rad_m4 * 0.9)
+        self.truth = RimModel(geom, softer, gain_lat=1.3, gain_rad=1.15)
         n = geom.n_spokes
-        # Erreur de tension initiale (en tours d'écrou) : du bruit + un défaut local.
-        self.tension = self.rng.normal(0.0, 0.28, n)
+        # Erreur de tension initiale (en tours d'écrou) : du bruit + des défauts locaux.
+        self.tension = self.rng.normal(0.0, 0.9, n)
         k = int(self.rng.integers(0, n))
-        self.tension[k] += 0.8
-        self.tension[(k + 2) % n] += 0.5
-        self.tension[(k + 9) % n] -= 0.6
+        self.tension[k] += 2.4
+        self.tension[(k + 2) % n] += 1.5
+        self.tension[(k + 9) % n] -= 1.8
         self._phi_fine = np.arange(0.0, 360.0, 0.5)
         self._recompute()
 

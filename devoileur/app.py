@@ -35,7 +35,9 @@ from PyQt5.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWind
 from . import theme
 from .config import Settings
 from .mapping import RevolutionMap, peak_to_peak
-from .model import InfluenceModel, WheelGeometry, wrap180
+from .config import update_bench_file
+from .mechanics import MATERIALS, RimModel
+from .model import WheelGeometry, wrap180
 from .bench import Sample, SimBench
 from .solver import CorrectionPlan, compute_plan
 from .vision import MARKER_ID
@@ -66,13 +68,16 @@ FIRST_STEP = 1          # Phase.INIT n'est plus utilisée (angle absolu donné p
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, hardware=None, seed: int = 7, geom: WheelGeometry | None = None):
+    def __init__(self, hardware=None, seed: int = 7, geom: WheelGeometry | None = None,
+                 rim: str = "acier"):
         """``hardware`` : :class:`devoileur.hardware.HardwareConfig` pour le banc réel,
-        ``None`` pour la maquette simulée."""
+        ``None`` pour la maquette simulée ; ``rim`` : matériau de la jante."""
         super().__init__()
         self.settings = Settings()
         self.geom = geom or WheelGeometry()
-        self.model = InfluenceModel(self.geom)
+        self.model = RimModel(self.geom, MATERIALS[rim])
+        self.gains_measured = False        # raideur réelle de la jante pas encore mesurée
+        self.raw = None                    # profils bruts (avant filtrage) de la dernière carte
         if hardware is not None:
             from .hardware import RealBench   # importe OpenCV / pyserial seulement si besoin
             self.bench = RealBench(self.geom, hardware)
@@ -103,6 +108,7 @@ class MainWindow(QMainWindow):
         self._frame = 0
 
         self._build_ui()
+        self.log(f"Modèle {self.model.describe()}", theme.TEXT_DIM)
         self.log("Nouvelle roue — faites-la tourner", theme.TEXT_DIM)
         self.set_phase(Phase.ROTATION)
         self._last = time.perf_counter()
@@ -186,10 +192,17 @@ class MainWindow(QMainWindow):
         self.speed = SpeedGauge(self.settings)
         self.lbl_spokes = MetricTile("Rayons")
         self.lbl_turns = MetricTile("Tours")
+        self.btn_side = QPushButton()
+        self.btn_side.setObjectName("Ghost")
+        self.btn_side.setToolTip("Côté (bride) vers lequel part le rayon qui porte l'ID 0.\n"
+                                 "Décide de toutes les consignes gauche / droite : à vérifier !")
+        self.btn_side.clicked.connect(self._toggle_side)
+        self._update_side_button()
         side = QVBoxLayout()
         side.setSpacing(10)
         side.addWidget(self.speed)
         side.addLayout(hbox(self.lbl_spokes, self.lbl_turns, spacing=10))
+        side.addWidget(self.btn_side)
         ref_card.body.addLayout(hbox(self.dial, side, spacing=14))
         left.addWidget(ref_card)
 
@@ -325,6 +338,8 @@ class MainWindow(QMainWindow):
     def restart(self) -> None:
         """Nouvelle roue (nouveau tirage de voile dans la simulation)."""
         self.bench.reset_sensors()
+        self.gains_measured = False
+        self.model.gain_lat = self.model.gain_rad = 1.0
         self.bench.new_wheel()
         self.spokes_confirmed = self._spokes_forced
         self.geom.count_known = self._spokes_forced
@@ -359,15 +374,50 @@ class MainWindow(QMainWindow):
             self.map.add(s.phi, s.lat_raw, s.rad_raw)
         self._finish_mapping()
 
+    def _applied_turns(self) -> np.ndarray:
+        """Tours réellement appliqués (actions validées) par rayon."""
+        x = np.zeros(self.geom.n_spokes)
+        if self.plan is not None:
+            for a in self.plan.actions:
+                if a.spoke in self.done:
+                    x[a.spoke] += a.turns
+        return x
+
+    def _compute_plan(self, lat, rad) -> CorrectionPlan:
+        st = self.settings
+        return compute_plan(self.geom, self.model, lat, rad, st.turn_quantum,
+                            st.max_turns_per_spoke, tol_lat=st.lat_tolerance_mm,
+                            tol_rad=st.rad_tolerance_mm,
+                            prudence=1.0 if self.gains_measured else st.first_prudence)
+
     def _finish_mapping(self) -> None:
-        lat, rad = self.map.profiles()
-        plan = compute_plan(self.geom, self.model, lat, rad, self.settings.turn_quantum,
-                            self.settings.max_turns_per_spoke)
-        ok = (plan.lat_pp_before <= self.settings.lat_tolerance_mm and
-              plan.rad_pp_before <= self.settings.rad_tolerance_mm)
+        st = self.settings
+        raw_lat, raw_rad = self.map.profiles()
+        # filtrage physique : ne garder que ce que des tensions de rayons peuvent produire
+        lat, rad = self.model.fit(raw_lat, raw_rad)
+        self.raw = (raw_lat, raw_rad)
+        defect = np.nanmax(np.abs(raw_rad - rad)) if np.isfinite(rad).any() else 0.0
+        if defect > st.rad_tolerance_mm:
+            k = int(np.nanargmax(np.abs(raw_rad - rad)))
+            spoke = self.geom.spoke_at(self.geom.bin_centers_deg()[k])
+            self.log(f"Défaut local de jante près du rayon {self.geom.label(spoke)} "
+                     f"({theme.fr(defect, 1)} mm, soudure ou choc ?) : non corrigeable par les rayons",
+                     theme.WARN)
         was_verify = self.phase == Phase.VERIFY
+        turns = self._applied_turns()
+        if was_verify and self.plan is not None and np.any(turns):
+            # raideur réelle de la jante : effet mesuré des corrections / effet prévu
+            f_lat, f_rad = self.model.identify((self.plan.lat_before, self.plan.rad_before),
+                                               (lat, rad), turns)
+            self.gains_measured = True
+            self.log(f"Raideur de la jante ajustée (voile ×{theme.fr(1 / f_lat, 2)}, saut "
+                     f"×{theme.fr(1 / f_rad, 2)}) : 1 tour ≈ {theme.fr(self.model.lat_mm_per_turn, 2)} mm "
+                     f"de voile, {theme.fr(self.model.rad_mm_per_turn, 2)} mm de saut", theme.ACCENT)
+        plan = self._compute_plan(lat, rad)
+        ok = (plan.lat_pp_before <= st.lat_tolerance_mm and
+              plan.rad_pp_before <= st.rad_tolerance_mm)
         self.plan = plan
-        self.log(f"Mesure : voile {theme.fr(plan.lat_pp_before)} mm · saut "
+        self.log(f"Mesure (filtrée) : voile {theme.fr(plan.lat_pp_before)} mm · saut "
                  f"{theme.fr(plan.rad_pp_before)} mm", theme.TEXT)
         if ok or not plan.actions:
             self.log("Roue dans les tolérances ✓", theme.TIGHTEN)
@@ -375,8 +425,11 @@ class MainWindow(QMainWindow):
         else:
             if was_verify:
                 self.iteration += 1
-            self.log(f"{len(plan.actions)} corrections proposées (prévu "
-                     f"{theme.fr(plan.lat_pp_after)} mm)", theme.WARN)
+            n_l = sum(1 for a in plan.actions if a.side_name == "gauche")
+            self.log(f"{len(plan.actions)} corrections ({n_l} à gauche, {len(plan.actions) - n_l} à droite) "
+                     f"· prévu voile {theme.fr(plan.lat_pp_after)} / saut {theme.fr(plan.rad_pp_after)} mm"
+                     + ("" if self.gains_measured else " (prudence 70 % : raideur à mesurer)"),
+                     theme.WARN)
             self.set_phase(Phase.CORRECTION)
 
     def _current_action(self):
@@ -467,6 +520,23 @@ class MainWindow(QMainWindow):
             if a is not None:
                 return "goto", self.geom.sensor_angle_deg - a.angle_deg
         return "still", None
+
+    def _update_side_button(self) -> None:
+        name = "gauche" if self.geom.first_spoke_left else "droite"
+        self.btn_side.setText(f"Rayon 01 (ID 0) côté {name}  ⇄")
+
+    def _toggle_side(self) -> None:
+        """Change le côté du rayon 01 : toutes les consignes gauche/droite s'inversent."""
+        g = self.geom
+        g.first_spoke_left = not g.first_spoke_left
+        update_bench_file(rayon_repere="gauche" if g.first_spoke_left else "droite")
+        self._update_side_button()
+        self.log(f"Rayon 01 (ID 0) côté {'gauche' if g.first_spoke_left else 'droite'}", theme.ACCENT)
+        if self.plan is not None and self.phase == Phase.CORRECTION:
+            self.plan = self._compute_plan(self.plan.lat_before, self.plan.rad_before)
+            self.done = set()
+            self.actions.set_actions(self.plan.actions, "Aucune correction nécessaire.")
+            self.log("Corrections recalculées", theme.WARN)
 
     def _camera_clicked(self, x: float, y: float) -> None:
         self.bench.set_center(x, y)
@@ -560,6 +630,11 @@ class MainWindow(QMainWindow):
         empty = np.full(n, np.nan)
         if self.phase in (Phase.ROTATION, Phase.MAPPING, Phase.VERIFY):
             lat, rad = self.map.profiles()
+            if self.map.coverage >= 0.9:          # courbe filtrée dès que le tour est presque complet
+                self.raw = (lat, rad)
+                lat, rad = self.model.fit(lat, rad)
+            else:
+                self.raw = None
             if self.phase == Phase.VERIFY and self.plan is not None:
                 return lat, rad, self.plan.lat_after, self.plan.rad_after
             return lat, rad, None, None
@@ -582,7 +657,7 @@ class MainWindow(QMainWindow):
         self.view3d.set_state(self.bench.rot_deg, lat, rad, actions, self.done,
                               cur.spoke if cur else None, markers)
         if self._frame % 2 == 0:  # le profil évolue lentement : 15 Hz
-            self.chart.set_data(lat, rad, plat, prad, phi, actions, markers)
+            self.chart.set_data(lat, rad, plat, prad, phi, actions, markers, self.raw)
         self.dial.set_state(self.bench.marker_angle, self.bench.tracked, markers)
         self.speed.set_speed(self.bench.speed, self.phase in (Phase.ROTATION, Phase.MAPPING,
                                                               Phase.VERIFY), self.bench.tracking)

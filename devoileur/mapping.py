@@ -6,6 +6,12 @@ bruit des VL6180X et permet de juger quand la carte est « sûre » : on
 continue tant que l'incertitude du profil (à l'échelle d'un rayon) n'est pas
 assez petite devant la tolérance (:meth:`RevolutionMap.uncertainty`).
 
+Les mesures aberrantes (reflet, rayon passant devant le capteur, saleté)
+sont écartées dès que la case a assez de mesures : écart à la moyenne de la
+case supérieur à ``OUTLIER_SIGMA`` fois le bruit estimé (filtre de Hampel).
+Le filtrage *physique* (ne garder que les déformées que des tensions de
+rayons peuvent produire) est fait ensuite par :meth:`mechanics.RimModel.fit`.
+
 Les valeurs brutes ne sont pas centrées (les capteurs ne le sont pas) :
 on retire simplement la moyenne sur le tour. Seules les *variations* le long
 de la jante comptent pour équilibrer la roue.
@@ -18,6 +24,9 @@ from .model import WheelGeometry, wrap180
 
 class RevolutionMap:
     """Accumulateur de mesures par case angulaire."""
+
+    OUTLIER_SIGMA = 4.0
+    OUTLIER_MIN_COUNT = 6
 
     def __init__(self, geom: WheelGeometry, min_samples: int = 2):
         self.geom = geom
@@ -32,6 +41,9 @@ class RevolutionMap:
         self.sumsq_lat = np.zeros(n)
         self.sumsq_rad = np.zeros(n)
         self.turns = 0.0
+        self.outliers = 0
+        self._noise = (float("inf"), float("inf"))
+        self._since_noise = 0
         self._last_phi: float | None = None
 
     def add(self, phi_deg: float, lat_raw: float, rad_raw: float) -> None:
@@ -41,14 +53,25 @@ class RevolutionMap:
         de saut ; tous deux à une constante près.
         """
         b = self.geom.bin_index(phi_deg)
+        if self._last_phi is not None:
+            self.turns += abs(float(wrap180(phi_deg - self._last_phi))) / 360.0
+        self._last_phi = phi_deg
+        n = self.count[b]
+        if n >= self.OUTLIER_MIN_COUNT and np.isfinite(self._noise[0]):
+            s_lat, s_rad = self._noise
+            if (abs(lat_raw - self.sum_lat[b] / n) > self.OUTLIER_SIGMA * max(s_lat, 0.05) or
+                    abs(rad_raw - self.sum_rad[b] / n) > self.OUTLIER_SIGMA * max(s_rad, 0.05)):
+                self.outliers += 1
+                return
+        self._since_noise += 1
+        if self._since_noise >= 200:          # bruit réestimé régulièrement
+            self._since_noise = 0
+            self._noise = self.noise()
         self.count[b] += 1
         self.sum_lat[b] += lat_raw
         self.sum_rad[b] += rad_raw
         self.sumsq_lat[b] += lat_raw * lat_raw
         self.sumsq_rad[b] += rad_raw * rad_raw
-        if self._last_phi is not None:
-            self.turns += abs(float(wrap180(phi_deg - self._last_phi))) / 360.0
-        self._last_phi = phi_deg
 
     @property
     def coverage(self) -> float:

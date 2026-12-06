@@ -18,6 +18,8 @@ class ProfileChart(QWidget):
 
     Hachures = zones pas encore mesurées ; bande verte = tolérance ;
     pointillés = profil prévu après corrections ; triangles = actions.
+    Courbe pleine = profil filtré par le modèle mécanique ; trait fin pâle =
+    mesure brute (l'écart entre les deux : bruit, soudure, chocs).
     Chaque rayon a son trait vertical (numéro en bas) et chaque marqueur
     ArUco sa ligne verticale (étiquette en haut).
     """
@@ -32,13 +34,16 @@ class ProfileChart(QWidget):
         self.cursor: float | None = None
         self.actions: dict[int, float] = {}
         self.markers: dict[int, tuple[float, bool]] = {0: (0.0, True)}
+        self.raw = None
         self.setMinimumHeight(200)
 
     def set_data(self, lat, rad, pred_lat=None, pred_rad=None, cursor=None, actions=None,
-                 markers=None):
-        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus."""
+                 markers=None, raw=None):
+        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus ;
+        ``raw`` : (voile, saut) bruts quand ``lat``/``rad`` sont filtrés."""
         if markers:
             self.markers = markers
+        self.raw = raw
         self.lat, self.rad = lat, rad
         self.pred_lat, self.pred_rad = pred_lat, pred_rad
         self.cursor = cursor
@@ -59,8 +64,9 @@ class ProfileChart(QWidget):
              self.s.rad_tolerance_mm, "#c79bff"),
         ]
         xs = lambda phi: left + w * (phi / 360.0)  # noqa: E731
-        for rect, name, data, pred, tol, color in lanes:
-            self._lane(p, rect, name, data, pred, tol, QColor(color), xs)
+        for k, (rect, name, data, pred, tol, color) in enumerate(lanes):
+            raw = None if self.raw is None else self.raw[k]
+            self._lane(p, rect, name, data, pred, tol, QColor(color), xs, raw)
 
         # rayons : trait vertical sur les deux couloirs + numéro dessous
         p.setFont(theme.num_font(10, QFont.Normal))
@@ -116,11 +122,12 @@ class ProfileChart(QWidget):
             p.setPen(Qt.NoPen)
             p.drawPolygon(QPolygonF([QPointF(x - 5, top), QPointF(x + 5, top), QPointF(x, top + 6)]))
 
-    def _lane(self, p, rect, name, data, pred, tol, color, xs):
+    def _lane(self, p, rect, name, data, pred, tol, color, xs, raw=None):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(theme.SURFACE_2))
         p.drawRoundedRect(rect, 8, 8)
-        finite = np.abs(data[np.isfinite(data)])
+        both = data if raw is None else np.concatenate([data, raw])
+        finite = np.abs(both[np.isfinite(both)])
         vmax = max(tol * 1.6, float(finite.max()) * 1.15 if finite.size else 0)
         ys = lambda v: rect.center().y() - (v / vmax) * rect.height() / 2 * 0.92  # noqa: E731
 
@@ -146,11 +153,22 @@ class ProfileChart(QWidget):
                        theme.fr(v, 1, signed=v != 0))
         p.setPen(color)
         p.setFont(theme.font(10, QFont.Bold, spacing=1.3))
-        p.drawText(QRectF(rect.left() + 10, rect.top() + 6, 200, 14), Qt.AlignLeft,
-                   name + "  ·  mm")
+        p.drawText(QRectF(rect.left() + 10, rect.top() + 6, 300, 14), Qt.AlignLeft,
+                   name + "  ·  mm" + ("  ·  filtré (mesure brute en pâle)" if raw is not None else ""))
 
-        # courbe mesurée (segments continus) + remplissage
         phi = self.geom.bin_centers_deg()
+        if raw is not None:                       # mesure brute, pâle
+            faint = QColor(color)
+            faint.setAlpha(80)
+            p.setPen(QPen(faint, 1))
+            p.setBrush(Qt.NoBrush)
+            for seg in self._runs(np.isfinite(raw)):
+                path = QPainterPath(QPointF(xs(phi[seg[0]]), ys(raw[seg[0]])))
+                for b in seg[1:]:
+                    path.lineTo(xs(phi[b]), ys(raw[b]))
+                p.drawPath(path)
+
+        # courbe (filtrée) en segments continus + remplissage
         for seg in self._runs(np.isfinite(data)):
             pts = [QPointF(xs(phi[b]), ys(data[b])) for b in seg]
             path = QPainterPath(pts[0])

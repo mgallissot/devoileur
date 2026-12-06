@@ -1,6 +1,29 @@
 """Réglages de l'atelier : tolérances, vitesses de rotation, critères de cartographie."""
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
+
+BENCH_FILE = Path.home() / ".devoileur" / "banc.json"   # réglages mémorisés du banc
+
+
+def read_bench_file(path: Path = BENCH_FILE) -> dict:
+    """Réglages mémorisés (position des capteurs, côté du rayon 01...) ; {} si absent."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def update_bench_file(path: Path = BENCH_FILE, **values) -> None:
+    """Met à jour quelques clés du fichier de réglages sans toucher aux autres."""
+    data = read_bench_file(path)
+    data.update(values)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
 
 
 @dataclass
@@ -36,5 +59,8 @@ class Settings:
 
     # Pilotage des corrections.
     turn_quantum: float = 0.125     # plus petite action proposée : 1/8 de tour
+    # Tant que la raideur réelle de la jante n'a pas été mesurée (1re itération),
+    # on ne propose que cette fraction de la correction calculée.
+    first_prudence: float = 0.7
     max_turns_per_spoke: float = 1.0
     align_tolerance_deg: float = 2.0

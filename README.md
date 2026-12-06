@@ -85,6 +85,39 @@ Dans la maquette, les étapes du fil d'Ariane (en haut) sont cliquables.
 Dans la vue 3D : glisser pour tourner autour de la roue, molette pour zoomer,
 double-clic pour revenir à la vue initiale.
 
+## Modèle mécanique et filtrage
+
+Le calcul des corrections repose sur un modèle physique de la roue
+(`devoileur/mechanics.py`). La jante y est une poutre circulaire posée sur
+une fondation élastique, et chaque rayon tendu agit comme un ressort.
+
+* **Un tour d'écrou** raccourcit le rayon d'un pas de filetage (0,45 mm).
+  La tension augmente d'environ 600 N. Le rayon tire alors la jante vers
+  sa bride (voile) et vers le moyeu (saut).
+* **Jante acier** (option `--jante`, acier par défaut) : 1 tour donne environ
+  0,26 mm de voile et 0,16 mm de saut. L'effet latéral s'étale sur plusieurs
+  rayons, avec un léger retour en sens inverse plus loin. L'effet radial est
+  très local.
+* **Solveur** : le voile et le saut sont pesés chacun par sa tolérance. La
+  tension moyenne de chaque côté est conservée : il redistribue la tension
+  sans tendre ni détendre la roue. Il combine donc les deux côtés de
+  lui-même :
+  * une paire gauche + droite au même endroit corrige le saut ;
+  * serrer d'un côté et desserrer de l'autre corrige le voile.
+* **Filtrage** : on ne garde de la mesure que les déformées que des
+  tensions de rayons peuvent produire. Le reste est affiché à part : bruit,
+  reflets, et soudure ou choc de la jante. Un défaut local signalé dans le
+  journal ne se corrige pas avec les rayons. En plus, chaque case angulaire
+  écarte les mesures aberrantes (filtre de Hampel).
+* **Prudence, puis raideur mesurée** : à la 1re itération, seulement 70 %
+  de la correction calculée est proposée. À chaque vérification, l'effet
+  mesuré des corrections est comparé à l'effet prévu, et la raideur du
+  modèle est ajustée à la roue réelle.
+* **Côté du rayon 01** : c'est le côté du rayon qui porte l'ID 0. Il décide
+  de toutes les consignes gauche/droite. Il se règle avec le bouton
+  « Rayon 01 (ID 0) côté … ⇄ » ou `--rayon-repere`, et il est mémorisé.
+  `--roue avant|arriere` donne la position des brides.
+
 ## Déroulé d'un dévoilage
 
 | # | Étape | Ce que fait l'opérateur | Ce que fait le logiciel |

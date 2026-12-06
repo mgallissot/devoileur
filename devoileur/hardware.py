@@ -35,7 +35,6 @@ Calibration automatique
 from __future__ import annotations
 
 import bisect
-import json
 import math
 import queue
 import re
@@ -49,6 +48,7 @@ import cv2
 import numpy as np
 
 from . import theme
+from .config import BENCH_FILE, read_bench_file, update_bench_file
 from .bench import CameraFrame, Sample
 from .model import WheelGeometry, wrap180
 from .vision import CameraCalibration, bgr_to_qimage
@@ -58,7 +58,6 @@ WHEEL_MARKERS = (0, 2, 3, 4)      # tous les marqueurs collés sur la roue
 MARKER_SENSORS = 1                # sur le support des capteurs
 PLAUSIBLE_SPOKES = (20, 24, 28, 32, 36, 40, 48)
 DISPLAY_WIDTH = 800   # largeur de l'image affichée (recadrée sur la roue)
-BENCH_FILE = Path.home() / ".devoileur" / "banc.json"   # position des capteurs mémorisée
 
 
 class SensorLock:
@@ -84,10 +83,8 @@ class SensorLock:
         self._samples: deque = deque(maxlen=self.N)
         self._saved = None
         if not self.locked and path is not None:
-            try:
-                self._saved = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                self._saved = None
+            saved = read_bench_file(path)
+            self._saved = saved if "angle" in saved else None
 
     def calibrated(self, c: CameraCalibration) -> None:
         """Jante trouvée : reprend la position mémorisée si la caméra n'a pas bougé."""
@@ -120,12 +117,8 @@ class SensorLock:
     def _save(self, c: CameraCalibration) -> None:
         if self.path is None:
             return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps({"angle": self.angle, "cx": float(c.cx), "cy": float(c.cy),
-                                             "r": float(c.rim_radius_px)}), encoding="utf-8")
-        except OSError:
-            pass
+        update_bench_file(self.path, angle=self.angle, cx=float(c.cx), cy=float(c.cy),
+                          r=float(c.rim_radius_px))
 
 
 # ======================================================================
