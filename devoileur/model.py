@@ -49,6 +49,7 @@ class WheelGeometry:
     flange_right_mm: float = 22.0     # bride droite (roue arrière déportée)
     sensor_angle_deg: float = 90.0    # position des capteurs dans l'image (12 h)
     first_spoke_left: bool = True     # le rayon 01 (marqueur) part vers la bride gauche
+    count_known: bool = True          # False tant que la caméra n'a pas compté les rayons
     n_bins: int = 180                 # résolution de la cartographie (2°)
 
     @property
@@ -86,6 +87,10 @@ class WheelGeometry:
         L'index interne ``spoke`` croît, lui, dans le sens trigonométrique
         (comme les angles φ) : le rayon d'index 1 est donc le n° ``n``.
         """
+        if spoke % self.n_spokes == 0:
+            return "01"
+        if not self.count_known:
+            return "?"                # numéro inconnu tant que le nombre de rayons ne l'est pas
         return f"{(-spoke) % self.n_spokes + 1:02d}"
 
 

@@ -54,6 +54,7 @@ def main(argv=None) -> int:
         hardware = HardwareConfig(port=args.port, camera=args.camera)
         geom.sensor_angle_deg = 270.0          # capteurs en bas, affiné par le marqueur ID 1
         geom.n_spokes = args.rayons or 36
+        geom.count_known = bool(args.rayons)   # sinon : compté par la caméra pendant la rotation
     elif args.rayons:
         geom.n_spokes = args.rayons
     if args.capteurs_angle is not None:

@@ -78,7 +78,9 @@ class MainWindow(QMainWindow):
             self.bench = SimBench(self.geom, seed)
             self.setWindowTitle("Dévoileur — maquette")
         self.map = RevolutionMap(self.geom, self.settings.min_samples_per_bin)
-        self.spokes_confirmed = hardware is None   # en réel : à détecter pendant la rotation
+        # en réel : nombre de rayons compté par la caméra, sauf s'il est imposé (--rayons)
+        self._spokes_forced = hardware is None or self.geom.count_known
+        self.spokes_confirmed = self._spokes_forced
 
         self.phase = Phase.INIT
         self.plan: CorrectionPlan | None = None
@@ -319,7 +321,8 @@ class MainWindow(QMainWindow):
     def restart(self) -> None:
         """Nouvelle roue (nouveau tirage de voile dans la simulation)."""
         self.bench.new_wheel()
-        self.spokes_confirmed = self.bench.virtual_operator
+        self.spokes_confirmed = self._spokes_forced
+        self.geom.count_known = self._spokes_forced
         self.iteration = 1
         self.set_phase(Phase.INIT)
 
@@ -507,10 +510,12 @@ class MainWindow(QMainWindow):
         if self.spokes_confirmed:
             return True
         est, conf = getattr(self.bench, "spoke_estimate", (None, 0.0))
-        if est is None or conf < 3.0:
-            return self.rotation_turns >= 3.0      # au-delà de 3 tours on garde la valeur courante
-        if est != self.geom.n_spokes:
+        if (est is None or conf < 3.0) and self.rotation_turns < 3.0:
+            return False
+        # au-delà de 3 tours : meilleure estimation de la caméra, sinon la valeur imposée
+        if est is not None and est != self.geom.n_spokes:
             self.geom.n_spokes = est
+        self.geom.count_known = True
         self.spokes_confirmed = True
         return True
 
@@ -585,7 +590,8 @@ class MainWindow(QMainWindow):
             self.lbl_spokes.set_value(str(g.n_spokes), "confirmé", theme.TIGHTEN)
         else:
             est, conf = getattr(self.bench, "spoke_estimate", (None, 0.0))
-            if est is not None and est != g.n_spokes:
+            g.count_known = est is not None and conf >= 2.0
+            if g.count_known and est != g.n_spokes:
                 # provisoire : numéros et graduations cohérents avec ce que voit la caméra
                 g.n_spokes = est
             self.lbl_spokes.set_value("?" if est is None else str(est),

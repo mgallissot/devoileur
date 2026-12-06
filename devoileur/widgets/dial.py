@@ -130,8 +130,8 @@ class AngleDial(QWidget):
         side = "gauche" if g.side_of(spoke) < 0 else "droite"
         p.setFont(theme.font(11))
         p.setPen(QColor(theme.TEXT_DIM))
-        p.drawText(QRectF(c.x() - 60, c.y() + 14, 120, 16), Qt.AlignCenter,
-                   f"rayon {g.label(spoke)} · {side}")
+        txt = f"rayon {g.label(spoke)} · {side}" if g.count_known or spoke == 0             else "rayons : comptage…"
+        p.drawText(QRectF(c.x() - 70, c.y() + 14, 140, 16), Qt.AlignCenter, txt)
         chip = "ALIGNÉ" if aligned else ("ARUCO" if self.tracked else "ESTIMÉ")
         chip_col = QColor(theme.TIGHTEN if aligned else (theme.ACCENT if self.tracked else theme.WARN))
         r = QRectF(c.x() - 30, c.y() + 33, 60, 17)
