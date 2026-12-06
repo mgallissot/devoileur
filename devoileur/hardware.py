@@ -389,6 +389,8 @@ class CameraWorker(threading.Thread):
     """
 
     DEAD_RECKONING_S = 6.0
+    FALLBACK_LATENCY_S = 0.10      # retard typique d'une webcam 1080p si pas d'horodatage
+    EXPOSURE_OFFSET_S = 0.0        # décalage éventuel horodatage → milieu de l'exposition
 
     def __init__(self, index: int, width: int = 1920, height: int = 1080):
         super().__init__(daemon=True)
@@ -401,6 +403,11 @@ class CameraWorker(threading.Thread):
         self.markers = MarkerSet()
         self.count_spokes = True
         self.fps = 0.0
+        self.latency = 0.0             # prise de vue → arrivée dans le programme (s)
+        self.processing_ms = 0.0       # prise de vue → résultat disponible (ms, lissé)
+        self.dropped = 0               # images abandonnées (traitement trop lent)
+        self._grabbed = None           # (t prise de vue, image) en attente de traitement
+        self._new_frame = threading.Condition()
         self.resolution = (0, 0)
         self.error = ""
         # (t, angle roue, ancré par un marqueur ?, écart corrigé au retour du marqueur)
@@ -429,14 +436,18 @@ class CameraWorker(threading.Thread):
             return
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+        grabber = threading.Thread(target=self._grab, args=(cap,), daemon=True)
+        grabber.start()
         detector = make_detector()
         last = None
         while not self._stop.is_set():
-            ok, frame = cap.read()
-            if not ok:
-                time.sleep(0.01)
+            with self._new_frame:
+                while self._grabbed is None and not self._stop.is_set():
+                    self._new_frame.wait(0.2)
+                item, self._grabbed = self._grabbed, None
+            if item is None:
                 continue
-            t = time.perf_counter()
+            t, frame = item          # t : instant de la prise de vue (horloge perf_counter)
             if last is not None:
                 self.fps = 0.9 * self.fps + 0.1 / max(t - last, 1e-3)
             last = t
@@ -449,7 +460,42 @@ class CameraWorker(threading.Thread):
             self._use_markers(t, dets, gray)
             with self.lock:
                 self.latest = (t, frame, dets)
+            self.processing_ms = 0.9 * self.processing_ms + 100 * (time.perf_counter() - t)
+        grabber.join(1.0)
         cap.release()
+
+    def _grab(self, cap) -> None:
+        """Lit la webcam sans arrêt et ne garde que la dernière image.
+
+        * Le traitement (ArUco ~20 ms en 1080p) ne retarde jamais la lecture :
+          une image qui n'a pas pu être traitée à temps est abandonnée au lieu
+          de s'accumuler (sinon l'image affichée et l'angle « traînent »).
+        * Horodatage : instant de **prise de vue** donné par le pilote
+          (CAP_PROP_POS_MSEC, même horloge que ``time.perf_counter`` sous
+          Windows/Media Foundation). Mesuré : l'image arrive 63 à 138 ms après
+          sa prise de vue ; dater à l'arrivée donnait un angle faux de
+          plusieurs degrés en rotation. Repli sur arrivée − ``FALLBACK_LATENCY_S``.
+        """
+        lats = deque(maxlen=60)
+        while not self._stop.is_set():
+            ok, frame = cap.read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            now = time.perf_counter()
+            t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+            if 0.0 <= now - t <= 1.0:
+                lats.append(now - t)
+                self.latency = float(np.median(lats))
+            else:                       # horodatage absent ou d'une autre horloge
+                t = now - self.FALLBACK_LATENCY_S
+                self.latency = self.FALLBACK_LATENCY_S
+            t += self.EXPOSURE_OFFSET_S
+            with self._new_frame:
+                if self._grabbed is not None:
+                    self.dropped += 1
+                self._grabbed = (t, frame)
+                self._new_frame.notify()
 
     def _calibrate(self, gray) -> None:
         """Hough sur les 5 premières images, médiane des cercles trouvés."""
@@ -528,7 +574,7 @@ class AngleTracker:
     MAX_GAP_S = 0.6
 
     def __init__(self):
-        self.points: deque = deque(maxlen=200)   # (t, angle déroulé)
+        self.points: deque = deque(maxlen=400)   # (t, angle déroulé) : > 6 s à 30 ips
         self.anchor_t: float | None = None       # dernier point donné par un marqueur
         self.dead_reckoning = False              # le dernier point est à l'estime
 
@@ -591,7 +637,6 @@ class HardwareConfig:
     camera: int = 0
     sensor_lag_s: float = 0.25        # retard du lissage du firmware v1
     raw_lag_s: float = 0.006          # firmware v2 : milieu de la mesure (~5 ms) avant l'horodatage
-    camera_latency_s: float = 0.06    # exposition + transfert d'une image
 
 
 class RealBench:
@@ -600,6 +645,7 @@ class RealBench:
     virtual_operator = False
     DISPLAY_ALPHA = 0.1      # lissage des tuiles capteurs (~0,1 s à 100 Hz)
     HOLD_S = 3.0             # attente max d'une mesure prise marqueurs masqués
+    FRAME_WAIT_S = 0.4       # attente max de l'image qui suit une mesure
 
     def __init__(self, geom: WheelGeometry, config: HardwareConfig):
         self.geom, self.cfg = geom, config
@@ -635,7 +681,7 @@ class RealBench:
         q = self.camera.marker_events
         while not q.empty():
             t, ang, anchored, err = q.get()
-            self.tracker.add(t - self.cfg.camera_latency_s, ang, anchored, err)
+            self.tracker.add(t, ang, anchored, err)       # t = instant de prise de vue
             if abs(err) >= 2.0:
                 self.messages.append(f"# ODO {err:+.1f}")
         self.camera.odometry.n_spokes = self.geom.n_spokes
@@ -645,7 +691,7 @@ class RealBench:
     def poll(self, dt: float, mode: str, target: float | None) -> list[Sample]:
         self._sync_camera()
         now = time.perf_counter()
-        ang = self.tracker.angle_at(now - self.cfg.camera_latency_s)
+        ang = self.tracker.angle_at(now)            # extrapolé jusqu'à maintenant
         self.tracked = ang is not None
         if ang is not None:
             self.marker_angle = ang
@@ -668,17 +714,23 @@ class RealBench:
     def _release(self, now: float) -> list[Sample]:
         """Positionne les mesures en attente.
 
+        Chaque mesure attend l'image prise juste après elle (jusqu'à
+        ``FRAME_WAIT_S``) : son angle est alors interpolé entre deux images.
         Une mesure prise pendant que l'angle est estimé à l'estime (marqueurs
         masqués) est retenue jusqu'au retour d'un marqueur, qui corrige
         rétroactivement l'angle ; au-delà de ``HOLD_S`` elle part avec l'angle
         estimé (dérive de l'ordre du degré).
         """
         tr = self.tracker
+        last_t = tr.points[-1][0] if tr.points else None
         out = []
         while self._pending:
             ts, lat, rad = self._pending[0]
+            # l'image prise après la mesure n'est pas encore traitée (~150 ms) :
+            # on l'attend pour interpoler l'angle plutôt que l'extrapoler
+            wait_frame = last_t is not None and ts > last_t and now - ts < self.FRAME_WAIT_S
             hold = tr.dead_reckoning and tr.anchor_t is not None and ts > tr.anchor_t
-            if hold and now - ts < self.HOLD_S:
+            if wait_frame or (hold and now - ts < self.HOLD_S):
                 break
             self._pending.popleft()
             a = tr.angle_at(ts)
@@ -774,7 +826,7 @@ class RealBench:
                 txt, col = "repères masqués · suivi par les rayons", theme.ACCENT
             else:
                 txt, col = f"roue suivie ({n} repère{'s' if n > 1 else ''})", theme.TIGHTEN
-            camera = (f"{c.fps:.0f} ips · {txt}", col)
+            camera = (f"{c.fps:.0f} ips · {c.processing_ms:.0f} ms · {txt}", col)
         return {"sensors": sensors, "camera": camera, "mode": ("banc réel", theme.TIGHTEN)}
 
     def close(self) -> None:
