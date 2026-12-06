@@ -46,6 +46,7 @@ class WheelGeometry:
     flange_left_mm: float = -36.0     # position latérale de la bride gauche
     flange_right_mm: float = 22.0     # bride droite (roue arrière déportée)
     sensor_angle_deg: float = 90.0    # position des capteurs dans l'image (12 h)
+    first_spoke_left: bool = True     # le rayon 01 (marqueur) part vers la bride gauche
     n_bins: int = 180                 # résolution de la cartographie (2°)
 
     @property
@@ -60,10 +61,11 @@ class WheelGeometry:
         return np.arange(self.n_spokes) * self.spoke_spacing_deg
 
     def spoke_sides(self) -> np.ndarray:
-        return np.where(np.arange(self.n_spokes) % 2 == 0, LEFT_SIDE, RIGHT_SIDE)
+        return np.array([self.side_of(i) for i in range(self.n_spokes)])
 
     def side_of(self, spoke: int) -> int:
-        return LEFT_SIDE if spoke % 2 == 0 else RIGHT_SIDE
+        left = (spoke % 2 == 0) == self.first_spoke_left
+        return LEFT_SIDE if left else RIGHT_SIDE
 
     def bin_centers_deg(self) -> np.ndarray:
         return (np.arange(self.n_bins) + 0.5) * self.bin_width_deg
@@ -89,7 +91,12 @@ class InfluenceModel:
         self.geom = geom
         self.lat_mm_per_turn = lat_mm_per_turn
         self.rad_mm_per_turn = rad_mm_per_turn
-        self.width_deg = width_spokes * geom.spoke_spacing_deg
+        self.width_spokes = width_spokes
+
+    @property
+    def width_deg(self) -> float:
+        # recalculé à chaque fois : le nombre de rayons peut changer (détection auto)
+        return self.width_spokes * self.geom.spoke_spacing_deg
 
     def kernel(self, phi_deg: np.ndarray) -> np.ndarray:
         """Matrice (len(phi), n_spokes) de l'influence brute (gaussienne)."""

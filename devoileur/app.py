@@ -34,10 +34,9 @@ from . import theme
 from .config import Settings
 from .mapping import RevolutionMap, peak_to_peak
 from .model import InfluenceModel, WheelGeometry, wrap180
-from .simulator import WheelSimulator
+from .bench import Sample, SimBench
 from .solver import CorrectionPlan, compute_plan
-from .vision import (MARKER_ID, ArucoTracker, CameraSource, SyntheticCamera, bgr_to_qimage,
-                     qimage_to_gray)
+from .vision import MARKER_ID
 from .widgets.actions import ActionsList
 from .widgets.camera_view import CameraView
 from .widgets.charts import ProfileChart, SensorTile
@@ -46,7 +45,6 @@ from .widgets.dial import AngleDial, SpeedGauge
 from .widgets.stepper import Stepper
 from .widgets.wheel3d import Wheel3DView
 
-SAMPLE_DT = 0.02        # 50 Hz, cadence des capteurs
 UI_DT = 1 / 30          # 30 Hz, rafraîchissement écran et caméra
 AUTO_DELAY_S = 2.5      # délai des enchaînements automatiques de la démo
 DWELL_S = 1.3           # temps passé sur un rayon avant de le considérer corrigé
@@ -65,18 +63,22 @@ STEP_LABELS = ["Initialisation", "Rotation", "Cartographie", "Correction", "Vér
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, camera_index: int | None = None, seed: int = 7):
+    def __init__(self, hardware=None, seed: int = 7, geom: WheelGeometry | None = None):
+        """``hardware`` : :class:`devoileur.hardware.HardwareConfig` pour le banc réel,
+        ``None`` pour la maquette simulée."""
         super().__init__()
-        self.setWindowTitle("Dévoileur — maquette")
         self.settings = Settings()
-        self.geom = WheelGeometry()
+        self.geom = geom or WheelGeometry()
         self.model = InfluenceModel(self.geom)
-        self.seed = seed
-        self.sim = WheelSimulator(self.geom, seed)
+        if hardware is not None:
+            from .hardware import RealBench   # importe OpenCV / pyserial seulement si besoin
+            self.bench = RealBench(self.geom, hardware)
+            self.setWindowTitle("Dévoileur — banc réel")
+        else:
+            self.bench = SimBench(self.geom, seed)
+            self.setWindowTitle("Dévoileur — maquette")
         self.map = RevolutionMap(self.geom, self.settings.min_samples_per_bin)
-        self.synth = SyntheticCamera(self.geom.n_spokes, self.geom.sensor_angle_deg)
-        self.tracker = ArucoTracker()
-        self.camera = CameraSource(camera_index) if camera_index is not None else None
+        self.spokes_confirmed = hardware is None   # en réel : à détecter pendant la rotation
 
         self.phase = Phase.INIT
         self.plan: CorrectionPlan | None = None
@@ -86,11 +88,11 @@ class MainWindow(QMainWindow):
         self.auto_at: float | None = None      # échéance d'un enchaînement automatique
         self.rotation_turns = 0.0
         self.rejected = 0
-        self.reading = (0.0, 0.0, 0.0)
-        self.marker_angle: float | None = None
+        self.lost = 0                       # mesures sans angle connu
         self.detections = []
+        self._phi = 0.0
         self._t = 0.0
-        self._sim_acc = self._ui_acc = 0.0
+        self._ui_acc = 0.0
         self._fps = 0.0
         self._log = deque(maxlen=5)
         self._frame = 0
@@ -168,6 +170,7 @@ class MainWindow(QMainWindow):
         cam_card.header.addWidget(self.cam_info)
         self.camera_view = CameraView()
         self.camera_view.setMinimumHeight(300)
+        self.camera_view.clicked.connect(self._camera_clicked)
         cam_card.body.addWidget(self.camera_view)
         left.addWidget(cam_card)
 
@@ -301,6 +304,7 @@ class MainWindow(QMainWindow):
             self.actions.set_actions([], "La liste des rayons à corriger apparaîtra\n"
                                          "après la cartographie.")
         self.rejected = 0
+        self.lost = 0
         self.stepper.set_current(min(int(phase), 4), finished=phase == Phase.DONE)
 
     def jump_to(self, step: int) -> None:
@@ -314,8 +318,8 @@ class MainWindow(QMainWindow):
 
     def restart(self) -> None:
         """Nouvelle roue (nouveau tirage de voile dans la simulation)."""
-        self.seed += 1
-        self.sim = WheelSimulator(self.geom, self.seed)
+        self.bench.new_wheel()
+        self.spokes_confirmed = self.bench.virtual_operator
         self.iteration = 1
         self.set_phase(Phase.INIT)
 
@@ -336,11 +340,13 @@ class MainWindow(QMainWindow):
 
     def _fast_forward_mapping(self) -> None:
         """Cartographie instantanée (2,2 tours à 40 °/s) pour explorer la maquette."""
+        samples = self.bench.fast_mapping()
+        if not samples:     # banc réel : il faut vraiment faire tourner la roue
+            self.set_phase(Phase.MAPPING)
+            return
         self.set_phase(Phase.MAPPING)
-        for _ in range(int(2.2 * 360 / (40 * SAMPLE_DT))):
-            self.sim.rot_deg = (self.sim.rot_deg + 40 * SAMPLE_DT) % 360
-            g, d, s = self.sim.read()
-            self.map.add(self.sim.phi_under_sensor(), (g - d) / 2, -s)
+        for s in samples:
+            self.map.add(s.phi, s.lat_raw, s.rad_raw)
         self._finish_mapping()
 
     def _finish_mapping(self) -> None:
@@ -372,7 +378,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _apply(self, action) -> None:
-        self.sim.apply(action.spoke, action.turns)
+        self.bench.apply(action.spoke, action.turns)
         self.done.add(action.spoke)
         self.log(f"Rayon {self.geom.label(action.spoke)} : {action.verb.lower()} {action.amount}",
                  theme.TIGHTEN if action.tighten else theme.LOOSEN)
@@ -386,10 +392,13 @@ class MainWindow(QMainWindow):
         dt = min(now - self._last, 0.1)
         self._last = now
         self._t += dt
-        self._sim_acc += dt
-        while self._sim_acc >= SAMPLE_DT:
-            self._sim_acc -= SAMPLE_DT
-            self._sample(SAMPLE_DT)
+        mode, target = self._operator()
+        for s in self.bench.poll(dt, mode, target):
+            self._on_sample(s)
+        for msg in getattr(self.bench, "messages", [])[:]:
+            if "ZERO" in msg:
+                self.log("Zéro capteurs (bouton de l'Arduino)", theme.WARN)
+            self.bench.messages.remove(msg)
         self._ui_acc += dt
         if self._ui_acc >= UI_DT:
             self._fps = 0.9 * self._fps + 0.1 / max(self._ui_acc, 1e-3)
@@ -421,18 +430,24 @@ class MainWindow(QMainWindow):
                 return "goto", self.geom.sensor_angle_deg - a.angle_deg
         return "still", None
 
-    def _sample(self, dt: float) -> None:
-        """Une mesure capteurs (50 Hz) et la logique de phase associée."""
-        mode, target = self._operator()
-        self.sim.step(dt, mode, target)
-        g, d, s = self.sim.read()
-        self.reading = (g, d, s)
-        phi = self.sim.phi_under_sensor()
-        speed = abs(self.sim.speed)
-        st = self.settings
+    def _camera_clicked(self, x: float, y: float) -> None:
+        self.bench.set_center(x, y)
+        self.log("Centre du moyeu placé à la main", theme.ACCENT)
+
+    def _on_sample(self, smp: Sample) -> None:
+        """Une mesure capteurs et la logique de phase associée."""
+        dt, speed, st = smp.dt, smp.speed, self.settings
+        if smp.phi is None:
+            self.lost += 1
+            if self.phase in (Phase.ROTATION, Phase.MAPPING, Phase.VERIFY):
+                return        # sans angle, la mesure ne peut pas être placée sur la roue
+            phi = self._phi
+        else:
+            phi = self._phi = smp.phi
 
         if self.phase == Phase.INIT:
-            aligned = abs(float(wrap180(phi))) <= st.align_tolerance_deg and speed < 3
+            aligned = (smp.phi is not None and speed < 3 and
+                       abs(float(wrap180(phi))) <= st.align_tolerance_deg)
             if aligned and self.auto_at is None:
                 self.auto_at = self._t + AUTO_DELAY_S
             elif not aligned:
@@ -440,12 +455,12 @@ class MainWindow(QMainWindow):
 
         elif self.phase in (Phase.ROTATION, Phase.MAPPING, Phase.VERIFY):
             if 2 < speed <= st.speed_reject:
-                self.map.add(phi, (g - d) / 2, -s)
+                self.map.add(phi, smp.lat_raw, smp.rad_raw)
             elif speed > st.speed_reject:
                 self.rejected += 1
             if self.phase == Phase.ROTATION:
                 self.rotation_turns += speed * dt / 360
-                if self.rotation_turns >= 1.0:
+                if self.rotation_turns >= 1.0 and self._confirm_spokes():
                     self.log(f"{self.geom.n_spokes} rayons comptés", theme.ACCENT)
                     self.phase = Phase.MAPPING
                     self.stepper.set_current(int(Phase.MAPPING))
@@ -457,6 +472,8 @@ class MainWindow(QMainWindow):
             if a is None:
                 if self.auto_at is None:
                     self.auto_at = self._t + AUTO_DELAY_S
+            elif not self.bench.virtual_operator:
+                pass          # banc réel : l'opérateur valide avec le bouton « Fait »
             elif abs(float(wrap180(phi - a.angle_deg))) < 1.5 and speed < 4:
                 self.dwell += dt
                 if self.dwell >= DWELL_S:
@@ -467,33 +484,28 @@ class MainWindow(QMainWindow):
         elif self.phase == Phase.DONE and self.auto_at is None:
             self.auto_at = self._t + 8.0
 
+    def _confirm_spokes(self) -> bool:
+        """Banc réel : adopte le nombre de rayons détecté par la caméra."""
+        if self.spokes_confirmed:
+            return True
+        est, conf = getattr(self.bench, "spoke_estimate", (None, 0.0))
+        if est is None or conf < 3.0:
+            return self.rotation_turns >= 3.0      # au-delà de 3 tours on garde la valeur courante
+        if est != self.geom.n_spokes:
+            self.geom.n_spokes = est
+        self.spokes_confirmed = True
+        return True
+
     def _update_camera(self) -> None:
-        """Image caméra + détection ArUco → angle monde du marqueur."""
-        if self.camera is not None:
-            frame = self.camera.read()
-            if frame is None:
-                return
-            img = bgr_to_qimage(frame)
-            gray = frame.mean(axis=2).astype(np.uint8)
-            source = "WEBCAM"
-        else:
-            img = self.synth.render(self.sim.rot_deg)
-            gray = qimage_to_gray(img)
-            source = "SIMULATION"
-        if self._frame % 2 == 0 or not self.detections:   # détection à 15 Hz suffit
-            self.detections = self.tracker.detect(gray)
-        calib = self.synth.calib
-        marker = [c for i, c in self.detections if i == MARKER_ID]
-        if marker:
-            cx, cy = marker[0].mean(axis=0)
-            self.marker_angle = calib.angle_of(cx, cy)
-            self._tracked = True
-        else:
-            # repli : suivi par comptage des rayons (ici : vérité du simulateur)
-            self.marker_angle = self.sim.rot_deg
-            self._tracked = False
-        self.camera_view.set_frame(img, self.detections, calib, self.geom.sensor_angle_deg,
-                                   self.marker_angle, self._fps, source)
+        """Image caméra (avec détections) fournie par le banc."""
+        frame = self.bench.camera_frame(self._fps)
+        if frame is None:
+            return
+        self.detections = frame.detections
+        self.camera_view.set_frame(frame.image, frame.detections, frame.calib,
+                                   self.geom.sensor_angle_deg,
+                                   self.bench.marker_angle if self.bench.tracked else None,
+                                   frame.fps, frame.source)
 
     # ======================================================================
     # Rafraîchissement de l'affichage
@@ -515,25 +527,24 @@ class MainWindow(QMainWindow):
 
     def _refresh(self) -> None:
         st, g = self.settings, self.geom
-        phi = self.sim.phi_under_sensor()
+        phi = self.bench.phi
         lat, rad, plat, prad = self._profiles_for_display()
         in_correction = self.phase == Phase.CORRECTION and self.plan is not None
         actions = {a.spoke: a.turns for a in self.plan.actions} if in_correction else {}
         cur = self._current_action() if in_correction else None
 
         # vue 3D, profil, cadran
-        self.view3d.set_state(self.sim.rot_deg, lat, rad, actions, self.done,
+        self.view3d.set_state(self.bench.rot_deg, lat, rad, actions, self.done,
                               cur.spoke if cur else None)
         if self._frame % 2 == 0:  # le profil évolue lentement : 15 Hz
             self.chart.set_data(lat, rad, plat, prad, phi, actions)
-        self.dial.set_state(self.marker_angle if self.marker_angle is not None else self.sim.rot_deg,
-                            getattr(self, "_tracked", True))
-        self.speed.set_speed(self.sim.speed, self.phase in (Phase.ROTATION, Phase.MAPPING,
-                                                            Phase.VERIFY))
-        gl, dr, sa = self.reading
-        self.tile_l.push(gl)
-        self.tile_r.push(dr)
-        self.tile_s.push(sa)
+        self.dial.set_state(self.bench.marker_angle, self.bench.tracked)
+        self.speed.set_speed(self.bench.speed, self.phase in (Phase.ROTATION, Phase.MAPPING,
+                                                              Phase.VERIFY))
+        for tile, name, value in zip((self.tile_l, self.tile_r, self.tile_s),
+                                     self.bench.tile_names, self.bench.tile_values):
+            tile.name = name
+            tile.push(value)
 
         # indicateurs
         lat_pp, rad_pp = peak_to_peak(lat), peak_to_peak(rad)
@@ -551,13 +562,13 @@ class MainWindow(QMainWindow):
         self.m_cov.set_value(f"{cov * 100:.0f}", f"{theme.fr(self.map.turns, 1)} tour(s) mesuré(s)",
                              theme.TIGHTEN if cov >= st.min_coverage else theme.TEXT_DIM)
         self.m_iter.set_value(str(self.iteration), "jusqu'à tolérance", theme.TEXT_DIM)
-        counted = min(g.n_spokes, int(self.rotation_turns * g.n_spokes)) \
-            if self.phase == Phase.ROTATION else g.n_spokes
-        if self.phase == Phase.INIT:
-            counted = 0
-        self.lbl_spokes.set_value(f"{counted}", f"sur {g.n_spokes}" if counted < g.n_spokes
-                                  else "suivi actif", theme.TIGHTEN if counted == g.n_spokes
-                                  else theme.TEXT_DIM)
+        if self.spokes_confirmed:
+            self.lbl_spokes.set_value(str(g.n_spokes), "confirmé", theme.TIGHTEN)
+        else:
+            est, conf = getattr(self.bench, "spoke_estimate", (None, 0.0))
+            self.lbl_spokes.set_value("?" if est is None else str(est),
+                                      "faites tourner" if est is None
+                                      else f"confiance {theme.fr(conf, 1)}", theme.WARN)
         self.lbl_turns.set_value(theme.fr(self.map.turns, 1),
                                  f"objectif {theme.fr(st.min_turns, 0)}", theme.TEXT_DIM)
 
@@ -571,13 +582,13 @@ class MainWindow(QMainWindow):
             self.act_summary.setText("")
 
         # pastilles
-        self.pill_sensors.set_state("simulés · 50 Hz", theme.TIGHTEN)
-        self.pill_camera.set_state(("webcam" if self.camera else "synthétique") +
-                                   f" · {self._fps:.0f} ips",
-                                   theme.TIGHTEN if self.detections else theme.WARN)
-        self.pill_mode.set_state("maquette", theme.ACCENT)
-        self.cam_info.setText(f"ArUco 4x4 · ID {MARKER_ID}  ·  " +
-                              ("repère détecté" if self.detections else "repère masqué"))
+        st_ = self.bench.status()
+        self.pill_sensors.set_state(*st_["sensors"])
+        self.pill_camera.set_state(*st_["camera"])
+        self.pill_mode.set_state(*st_["mode"])
+        ids = sorted(i for i, _ in self.detections)
+        self.cam_info.setText("ArUco 4x4 · " + (" + ".join(f"ID {i}" for i in ids) or "aucun repère")
+                              + ("" if self.bench.virtual_operator else "  ·  clic = centre du moyeu"))
         self._refresh_banner(phi)
 
     def _refresh_banner(self, phi: float) -> None:
@@ -597,9 +608,13 @@ class MainWindow(QMainWindow):
             btn = "Définir l'origine"
             btn_enabled = abs(delta) <= st.align_tolerance_deg * 1.5
         elif self.phase == Phase.ROTATION:
-            n = min(self.geom.n_spokes, int(self.rotation_turns * self.geom.n_spokes))
             title = "Faites tourner la roue régulièrement"
-            sub = f"Comptage des rayons : {n} / {self.geom.n_spokes} — un tour complet est nécessaire"
+            if self.spokes_confirmed:
+                sub = f"{self.geom.n_spokes} rayons · un tour complet pour prendre le rythme"
+            else:
+                est, conf = getattr(self.bench, "spoke_estimate", (None, 0.0))
+                sub = ("Comptage des rayons en cours…" if est is None else
+                       f"Rayons détectés : {est} (confiance {theme.fr(conf, 1)})")
             progress = self.rotation_turns
             btn = "Recommencer le tour"
             coach = verdict
@@ -611,6 +626,8 @@ class MainWindow(QMainWindow):
                    "continuez à tourner sans à-coups")
             if self.rejected:
                 sub += f" · {self.rejected} mesures ignorées (trop vite)"
+            if self.lost:
+                sub += f" · {self.lost} sans angle (repère perdu)"
             progress = min(self.map.coverage / st.min_coverage, self.map.turns / st.min_turns)
             btn = "Reprendre la mesure"
             coach = verdict
@@ -652,6 +669,5 @@ class MainWindow(QMainWindow):
             self.coach.hide()
 
     def closeEvent(self, e):
-        if self.camera is not None:
-            self.camera.release()
+        self.bench.close()
         super().closeEvent(e)

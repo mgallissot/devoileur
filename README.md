@@ -30,6 +30,28 @@ l'API `ArucoDetector`) et pyserial.
 .venv\Scripts\python -m devoileur --screenshot capture.png --delay 5
 ```
 
+### Banc réel
+
+```powershell
+.venv\Scripts\python -m devoileur --reel                       # Arduino sur COM4, webcam 0
+.venv\Scripts\python -m devoileur --reel --port COM5 --rayons 28 --rayon-repere droite
+```
+
+* **Capteurs** : le firmware actuel du projet `unveiler` est accepté tel quel
+  (`saut:… voile:…`). Son lissage retarde la mesure d'environ 0,25 s, ce que
+  le logiciel compense. Le format brut `g:… d:… s:…` est aussi accepté et il
+  est recommandé.
+* **Marqueurs** : l'ID 0 sur un rayon et l'ID 1 sur le support des capteurs
+  (voir [docs/marqueurs_aruco.pdf](docs/marqueurs_aruco.pdf), généré par
+  `tools/generate_markers.py`).
+* **Calibration automatique** : la jante est trouvée par transformée de Hough
+  et les capteurs sont placés grâce à l'ID 1. Un clic sur l'image corrige le
+  centre du moyeu.
+* **Nombre de rayons** : il est détecté pendant la rotation, ou imposé avec
+  `--rayons`.
+* `--rayon-repere gauche|droite` indique de quel côté (bride) part le rayon
+  qui porte l'ID 0.
+
 Dans la maquette, les étapes du fil d'Ariane (en haut) sont cliquables.
 Dans la vue 3D : glisser pour tourner autour de la roue, molette pour zoomer,
 double-clic pour revenir à la vue initiale.
@@ -107,13 +129,10 @@ tests/             tests du cœur de calcul : python -m unittest
 
 ## Prochaines étapes
 
-1. **Liaison série avec l'Arduino** : le firmware actuel (`unveiler`) envoie
-   `saut`/`voile` déjà filtrés et remis à zéro. Pour l'application, il vaut
-   mieux qu'il envoie les **distances brutes** `g:…, d:…, s:…` avec un
-   horodatage, et laisser le PC filtrer et équilibrer.
-2. **Calibration caméra** : cliquer le centre du moyeu et le bord de la jante
-   pour obtenir `CameraCalibration`. À terme, l'estimer automatiquement
-   (cercle de Hough).
+1. **Firmware** : envoyer les **distances brutes** `g:… d:… s:…` plutôt que
+   les valeurs lissées, pour supprimer le retard de ~0,25 s.
+2. **Calibration caméra** : ajuster une ellipse sur la trajectoire de l'ID 0
+   pour corriger une caméra placée de biais.
 3. **Suivi angulaire robuste** : compter les rayons par flux optique quand le
    marqueur est masqué, et fusionner avec la détection ArUco.
 4. **Identification du modèle** : mesurer l'effet réel de chaque correction

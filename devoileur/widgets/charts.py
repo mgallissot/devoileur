@@ -59,7 +59,7 @@ class ProfileChart(QWidget):
         p.setFont(theme.num_font(10, QFont.Normal))
         for i, a in enumerate(self.geom.spoke_angles_deg()):
             x = xs(a)
-            col = theme.qc(theme.LEFT if i % 2 == 0 else theme.RIGHT, 200)
+            col = theme.qc(theme.LEFT if self.geom.side_of(i) < 0 else theme.RIGHT, 200)
             p.setPen(QPen(col, 1))
             base = self.height() - bottom
             p.drawLine(QPointF(x, base + 2), QPointF(x, base + 6))

@@ -3,7 +3,7 @@
 import math
 
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
@@ -13,8 +13,11 @@ from ..vision import CameraCalibration, MARKER_ID
 
 
 class CameraView(QWidget):
+    clicked = pyqtSignal(float, float)   # coordonnées dans l'image affichée
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._xf = None   # (ox, oy, k) : image → widget
         self.image: QImage | None = None
         self.detections: list[tuple[int, np.ndarray]] = []
         self.calib: CameraCalibration | None = None
@@ -59,6 +62,7 @@ class CameraView(QWidget):
         oy = (outer.height() - ih * k) / 2
         p.drawImage(QRectF(ox, oy, iw * k, ih * k), self.image)
         tr = lambda x, y: QPointF(ox + x * k, oy + y * k)  # noqa: E731
+        self._xf = (ox, oy, k)
 
         c = self.calib
         if c is not None:
@@ -118,6 +122,11 @@ class CameraView(QWidget):
         self._chip(p, QPointF(outer.width() - tw - 12, 12), txt, QColor(theme.TEXT_DIM))
         if not self.detections:
             self._chip(p, QPointF(12, 44), "Repère masqué · suivi par rayons", QColor(theme.WARN))
+
+    def mousePressEvent(self, e):
+        if self._xf is not None:
+            ox, oy, k = self._xf
+            self.clicked.emit((e.x() - ox) / k, (e.y() - oy) / k)
 
     def _chip(self, p, pos: QPointF, text, color: QColor, centered=False, big=False):
         p.setFont(theme.num_font(14) if big else theme.font(11, QFont.DemiBold))

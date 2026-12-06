@@ -63,7 +63,7 @@ class AngleDial(QWidget):
 
         # rayons (graduations) qui tournent avec la roue
         for i, a in enumerate(g.spoke_angles_deg()):
-            col = theme.qc(theme.LEFT if i % 2 == 0 else theme.RIGHT, 150)
+            col = theme.qc(theme.LEFT if g.side_of(i) < 0 else theme.RIGHT, 150)
             p.setPen(QPen(col, 2 if i else 3))
             ang = a + self.marker_angle
             p.drawLine(self._pt(c, R - 18, ang), self._pt(c, R - 10, ang))
@@ -111,7 +111,7 @@ class AngleDial(QWidget):
         p.drawText(QRectF(c.x() - 60, c.y() - 28, 120, R * 0.42), Qt.AlignCenter,
                    theme.fr(delta, 1, signed=True) + "°")
         spoke = g.spoke_at(self.phi)
-        side = "gauche" if spoke % 2 == 0 else "droite"
+        side = "gauche" if g.side_of(spoke) < 0 else "droite"
         p.setFont(theme.font(11))
         p.setPen(QColor(theme.TEXT_DIM))
         p.drawText(QRectF(c.x() - 60, c.y() + 14, 120, 16), Qt.AlignCenter,

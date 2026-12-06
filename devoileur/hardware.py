@@ -1,0 +1,495 @@
+"""Banc réel : Arduino (3 × VL6180X) sur port série + webcam OpenCV.
+
+Fils d'exécution
+----------------
+* :class:`SerialSensors` lit le port série et date chaque ligne reçue.
+* :class:`CameraWorker` capture la webcam (1920×1080 si possible), détecte les
+  marqueurs ArUco, calibre la roue et compte les rayons, hors du fil de l'IHM.
+
+Formats série acceptés
+----------------------
+* firmware actuel : ``saut:-0.13 voile:0.06 sautPP:0.13 voilePP:0.06``
+  (valeurs déjà lissées par une moyenne exponentielle et remises à zéro) ;
+* format brut recommandé : ``g:14.20 d:9.10 s:11.50`` (distances en mm).
+
+Le lissage du firmware actuel retarde la mesure d'environ 0,25 s : on
+compense en datant la mesure dans le passé (``sensor_lag_s``).
+
+Calibration automatique
+-----------------------
+* centre et rayon de la jante : transformée de Hough sur les premières images
+  (un clic sur l'image permet de corriger le centre) ;
+* position des capteurs : angle du marqueur ID 1 collé sur leur support ;
+* angle de la roue : angle du marqueur ID 0 (rayon 01), interpolé entre deux
+  détections et extrapolé brièvement quand il est masqué ;
+* nombre de rayons : profil d'intensité sur un anneau proche de la jante,
+  accumulé dans le repère de la roue pendant la rotation (le décor s'efface,
+  les rayons se renforcent), puis analyse de Fourier.
+"""
+
+from __future__ import annotations
+
+import math
+import queue
+import re
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from . import theme
+from .bench import CameraFrame, Sample
+from .model import WheelGeometry, wrap180
+from .vision import CameraCalibration, bgr_to_qimage
+
+MARKER_WHEEL = 0      # sur le rayon 01
+MARKER_SENSORS = 1    # sur le support des capteurs
+PLAUSIBLE_SPOKES = (20, 24, 28, 32, 36, 40, 48)
+DISPLAY_WIDTH = 800   # largeur de l'image affichée (recadrée sur la roue)
+
+
+# ======================================================================
+# Capteurs
+# ======================================================================
+_PAIR = re.compile(r"([A-Za-z]+)\s*:\s*(-?\d+(?:\.\d+)?)")
+
+
+def parse_line(line: str):
+    """Ligne série → (lat_raw, rad_raw, valeurs affichées) ou None."""
+    v = {k.lower(): float(x) for k, x in _PAIR.findall(line)}
+    if {"g", "d", "s"} <= v.keys():
+        return (v["g"] - v["d"]) / 2, -v["s"], (v["g"], v["d"], v["s"])
+    if {"voile", "saut"} <= v.keys():
+        return v["voile"], -v["saut"], (v["voile"], v["saut"], v.get("voilepp", 0.0))
+    return None
+
+
+class SerialSensors(threading.Thread):
+    """Lecture continue du port série ; les mesures arrivent dans :attr:`queue`."""
+
+    def __init__(self, port: str, baud: int = 115200):
+        super().__init__(daemon=True)
+        self.port, self.baud = port, baud
+        self.queue: queue.Queue = queue.Queue()
+        self.events: queue.Queue = queue.Queue()
+        self.connected = False
+        self.raw_format = False
+        self.rate = 0.0
+        self.error = ""
+        self._stop = threading.Event()
+
+    def run(self) -> None:
+        import serial
+        try:
+            ser = serial.Serial(self.port, self.baud, timeout=0.5)
+        except Exception as exc:  # noqa: BLE001 — affiché tel quel à l'opérateur
+            self.error = str(exc)
+            return
+        self.connected = True
+        arrivals: deque = deque(maxlen=60)
+        t_est = None
+        with ser:
+            while not self._stop.is_set():
+                try:
+                    line = ser.readline().decode("ascii", "replace").strip()
+                except Exception as exc:  # noqa: BLE001 — câble débranché…
+                    self.error, self.connected = str(exc), False
+                    return
+                if not line:
+                    continue
+                t_arrival = time.perf_counter()
+                parsed = parse_line(line)
+                if parsed is None:
+                    self.events.put(line)        # « --- ZERO --- », messages de démarrage…
+                    continue
+                self.raw_format = "g:" in line
+                # Débit sur une fenêtre glissante (les lignes arrivent parfois par paquets
+                # via l'USB) ; on redate les mesures à cadence régulière, sans s'écarter
+                # de plus de 150 ms de l'heure d'arrivée.
+                arrivals.append(t_arrival)
+                span = arrivals[-1] - arrivals[0]
+                if span > 0.5:
+                    self.rate = (len(arrivals) - 1) / span
+                period = 1.0 / self.rate if self.rate > 1 else 0.045
+                t_est = t_arrival if t_est is None else                     min(t_arrival, max(t_est + period, t_arrival - 0.15))
+                self.queue.put((t_est, *parsed))
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+# ======================================================================
+# Vision
+# ======================================================================
+def make_detector() -> cv2.aruco.ArucoDetector:
+    """Détecteur réglé pour de petits marqueurs (~25–35 px) un peu flous.
+
+    La correction d'erreur est au maximum : cela fait apparaître de faux
+    marqueurs dans le décor, éliminés ensuite (seuls les ID 0 et 1 comptent,
+    et l'ID 0 doit se trouver sur la roue).
+    """
+    p = cv2.aruco.DetectorParameters()
+    p.adaptiveThreshWinSizeMin = 5
+    p.adaptiveThreshWinSizeMax = 45
+    p.adaptiveThreshWinSizeStep = 20
+    p.minMarkerPerimeterRate = 0.03
+    p.maxMarkerPerimeterRate = 0.5
+    p.polygonalApproxAccuracyRate = 0.06
+    p.errorCorrectionRate = 1.0
+    p.perspectiveRemovePixelPerCell = 4
+    p.perspectiveRemoveIgnoredMarginPerCell = 0.25
+    p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    return cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), p)
+
+
+def find_rim(gray: np.ndarray):
+    """Cercle de la jante (cx, cy, r) en pixels par Hough, ou None."""
+    s = 0.25          # en quart de résolution : ~60 ms au lieu de >1 s en 1080p
+    h = gray.shape[0] * s
+    small = cv2.medianBlur(cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), 3)
+    circles = cv2.HoughCircles(small, cv2.HOUGH_GRADIENT, dp=1.2, minDist=h / 4,
+                               param1=120, param2=40, minRadius=int(h * 0.12),
+                               maxRadius=int(h * 0.48))
+    if circles is None:
+        return None
+    cx, cy, r = circles[0][0] / s
+    return float(cx), float(cy), float(r)
+
+
+class SpokeCounter:
+    """Compte les rayons en moyennant un anneau d'image dans le repère de la roue."""
+
+    BINS = 1440
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.sum = np.zeros(self.BINS)
+        self.count = np.zeros(self.BINS)
+        self.visited: set[int] = set()
+        self.estimate: int | None = None
+        self.confidence = 0.0
+
+    def add(self, gray: np.ndarray, calib: CameraCalibration, marker_angle: float) -> None:
+        wheel = np.arange(self.BINS) * 360.0 / self.BINS
+        world = np.radians(wheel + marker_angle)
+        prof = np.zeros(self.BINS)
+        for frac in (0.86, 0.90, 0.94):
+            r = frac * calib.rim_radius_px
+            xs = (calib.cx + r * np.cos(world)).astype(np.float32)[None]
+            ys = (calib.cy - r * np.sin(world) * calib.squash).astype(np.float32)[None]
+            prof += cv2.remap(gray, xs, ys, cv2.INTER_LINEAR).astype(float)[0]
+        self.sum += prof
+        self.count += 1
+        self.visited.add(int(marker_angle // 15) % 24)
+        if len(self.visited) >= 16 and int(self.count[0]) % 5 == 0:
+            self._estimate()
+
+    def _estimate(self) -> None:
+        ring = self.sum / np.maximum(self.count, 1)
+        k = 41
+        smooth = np.convolve(np.r_[ring[-k:], ring, ring[:k]], np.ones(k) / k, "same")[k:-k]
+        spec = np.abs(np.fft.rfft(ring - smooth))
+        scores = {n: spec[n] for n in PLAUSIBLE_SPOKES}
+        best = max(scores, key=scores.get)
+        noise = np.median(spec[16:60]) + 1e-9
+        self.estimate, self.confidence = best, float(scores[best] / noise)
+
+
+class CameraWorker(threading.Thread):
+    """Capture + détection + calibration, publiés dans :attr:`latest`."""
+
+    def __init__(self, index: int, width: int = 1920, height: int = 1080):
+        super().__init__(daemon=True)
+        self.index, self.size = index, (width, height)
+        self.lock = threading.Lock()
+        self.latest = None            # (t, image affichée, détections, échelle)
+        self.calib: CameraCalibration | None = None
+        self.sensor_angle: float | None = None
+        self.spokes = SpokeCounter()
+        self.count_spokes = True
+        self.fps = 0.0
+        self.resolution = (0, 0)
+        self.error = ""
+        self.marker_events: queue.Queue = queue.Queue()   # (t, angle ID 0)
+        self._rims: list = []
+        self._stop = threading.Event()
+        self._manual_center = False
+
+    def set_center(self, x: float, y: float) -> None:
+        with self.lock:
+            r = self.calib.rim_radius_px if self.calib else 300.0
+            self.calib = CameraCalibration(x, y, r, 1.0)
+            self._manual_center = True
+
+    def run(self) -> None:
+        cap = cv2.VideoCapture(self.index, cv2.CAP_MSMF)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            self.error = f"webcam {self.index} introuvable"
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+        detector = make_detector()
+        last = None
+        while not self._stop.is_set():
+            ok, frame = cap.read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            t = time.perf_counter()
+            if last is not None:
+                self.fps = 0.9 * self.fps + 0.1 / max(t - last, 1e-3)
+            last = t
+            h, w = frame.shape[:2]
+            self.resolution = (w, h)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            self._calibrate(gray)
+            corners, ids, _ = detector.detectMarkers(gray)
+            dets = self._filter(corners, ids)
+            self._use_markers(t, dets, gray)
+            with self.lock:
+                self.latest = (t, frame, dets)
+        cap.release()
+
+    def _calibrate(self, gray) -> None:
+        """Hough sur les 5 premières images, médiane des cercles trouvés."""
+        if self._manual_center or len(self._rims) >= 5:
+            return
+        rim = find_rim(gray)
+        if rim is not None:
+            self._rims.append(rim)
+        if len(self._rims) >= 3:
+            cx, cy, r = np.median(np.array(self._rims), axis=0)
+            with self.lock:
+                self.calib = CameraCalibration(cx, cy, r, 1.0)
+
+    def _filter(self, corners, ids):
+        """Garde un seul ID 0 (sur la roue) et un seul ID 1."""
+        if ids is None:
+            return []
+        best: dict[int, np.ndarray] = {}
+        c = self.calib
+        for cc, i in zip(corners, ids.flatten()):
+            i = int(i)
+            if i not in (MARKER_WHEEL, MARKER_SENSORS):
+                continue
+            q = cc.reshape(4, 2)
+            if c is not None:
+                d = math.hypot(*(q.mean(axis=0) - (c.cx, c.cy))) / c.rim_radius_px
+                lo, hi = (0.2, 1.05) if i == MARKER_WHEEL else (0.7, 1.5)
+                if not lo <= d <= hi:
+                    continue
+            if i not in best:
+                best[i] = q
+        return list(best.items())
+
+    def _use_markers(self, t, dets, gray) -> None:
+        c = self.calib
+        if c is None:
+            return
+        for i, q in dets:
+            ang = c.angle_of(*q.mean(axis=0))
+            if i == MARKER_SENSORS:
+                self.sensor_angle = ang if self.sensor_angle is None else \
+                    (self.sensor_angle + 0.1 * float(wrap180(ang - self.sensor_angle))) % 360
+            else:
+                self.marker_events.put((t, ang))
+                if self.count_spokes:
+                    self.spokes.add(gray, c, ang)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+class AngleTracker:
+    """Angle du marqueur ID 0 à un instant donné (interpolation / extrapolation courte)."""
+
+    MAX_GAP_S = 0.6
+
+    def __init__(self):
+        self.points: deque = deque(maxlen=12)   # (t, angle déroulé)
+
+    def add(self, t: float, angle: float) -> None:
+        if self.points:
+            prev_t, prev = self.points[-1]
+            if t <= prev_t:
+                return
+            angle = prev + float(wrap180(angle - prev))
+        self.points.append((t, angle))
+
+    def _fit(self, t: float):
+        pts = [(ti, a) for ti, a in self.points if t - 1.5 <= ti][-6:]
+        if not pts or t - pts[-1][0] > self.MAX_GAP_S:
+            return None
+        if len(pts) == 1:
+            return pts[0][1], 0.0
+        ts = np.array([p[0] for p in pts])
+        ans = np.array([p[1] for p in pts])
+        slope, icpt = np.polyfit(ts - ts[-1], ans, 1)
+        return float(icpt), float(slope)
+
+    def angle_at(self, t: float) -> float | None:
+        if not self.points:
+            return None
+        # interpolation si t est encadré par deux détections, sinon droite de régression
+        pts = list(self.points)
+        for (t0, a0), (t1, a1) in zip(pts, pts[1:]):
+            if t0 <= t <= t1:
+                return (a0 + (a1 - a0) * (t - t0) / (t1 - t0)) % 360
+        fit = self._fit(t)
+        if fit is None:
+            return None
+        icpt, slope = fit
+        return (icpt + slope * (t - pts[-1][0])) % 360
+
+    def speed_at(self, t: float) -> float:
+        fit = self._fit(t)
+        return 0.0 if fit is None else fit[1]
+
+
+@dataclass
+class HardwareConfig:
+    port: str = "COM4"
+    camera: int = 0
+    sensor_lag_s: float = 0.25        # retard du lissage du firmware actuel
+    camera_latency_s: float = 0.06    # exposition + transfert d'une image
+
+
+class RealBench:
+    """Banc réel : mêmes services que :class:`devoileur.bench.SimBench`."""
+
+    virtual_operator = False
+
+    def __init__(self, geom: WheelGeometry, config: HardwareConfig):
+        self.geom, self.cfg = geom, config
+        self.serial = SerialSensors(config.port)
+        self.camera = CameraWorker(config.camera)
+        self.serial.start()
+        self.camera.start()
+        self.tracker = AngleTracker()
+        self.tile_values = (0.0, 0.0, 0.0)
+        self.marker_angle = 0.0
+        self.tracked = False
+        self.speed = 0.0
+        self._last_t: float | None = None
+        self.messages: list[str] = []
+
+    @property
+    def tile_names(self):
+        return ("Gauche", "Droite", "Saut") if self.serial.raw_format else \
+            ("Voile", "Saut", "Voile c-à-c")
+
+    @property
+    def rot_deg(self) -> float:
+        return self.marker_angle
+
+    @property
+    def phi(self) -> float:
+        return (self.geom.sensor_angle_deg - self.marker_angle) % 360
+
+    def _sync_camera(self) -> None:
+        """Transfère détections et calibration du fil caméra vers le suivi."""
+        q = self.camera.marker_events
+        while not q.empty():
+            t, ang = q.get()
+            self.tracker.add(t - self.cfg.camera_latency_s, ang)
+        if self.camera.sensor_angle is not None:
+            self.geom.sensor_angle_deg = self.camera.sensor_angle
+
+    def poll(self, dt: float, mode: str, target: float | None) -> list[Sample]:
+        self._sync_camera()
+        now = time.perf_counter()
+        ang = self.tracker.angle_at(now - self.cfg.camera_latency_s)
+        self.tracked = ang is not None
+        if ang is not None:
+            self.marker_angle = ang
+        self.speed = self.tracker.speed_at(now)
+        while not self.serial.events.empty():
+            self.messages.append(self.serial.events.get())
+        out = []
+        while not self.serial.queue.empty():
+            t, lat, rad, tiles = self.serial.queue.get()
+            self.tile_values = tiles
+            ts = t - self.cfg.sensor_lag_s
+            a = self.tracker.angle_at(ts)
+            phi = None if a is None else (self.geom.sensor_angle_deg - a) % 360
+            sdt = 0.0 if self._last_t is None else t - self._last_t
+            self._last_t = t
+            out.append(Sample(lat, rad, phi, abs(self.tracker.speed_at(ts)), sdt))
+        return out
+
+    def camera_frame(self, fps: float) -> CameraFrame | None:
+        with self.camera.lock:
+            latest, calib = self.camera.latest, self.camera.calib
+        if latest is None:
+            return None
+        _, frame, dets = latest
+        h, w = frame.shape[:2]
+        # recadrage 4:3 centré sur la roue (image entière tant que la jante n'est pas trouvée)
+        if calib is not None:
+            ch = min(h, int(calib.rim_radius_px * 2.5))
+            cw = min(w, ch * 4 // 3)
+            x0 = int(np.clip(calib.cx - cw / 2, 0, w - cw))
+            y0 = int(np.clip(calib.cy - ch / 2, 0, h - ch))
+        else:
+            x0, y0, cw, ch = 0, 0, w, h
+        s = DISPLAY_WIDTH / cw
+        view = cv2.resize(frame[y0:y0 + ch, x0:x0 + cw], (DISPLAY_WIDTH, int(ch * s)),
+                          interpolation=cv2.INTER_AREA)
+        disp_calib = None if calib is None else CameraCalibration(
+            (calib.cx - x0) * s, (calib.cy - y0) * s, calib.rim_radius_px * s, calib.squash)
+        dets = [(i, (q - (x0, y0)) * s) for i, q in dets]
+        self._view = (x0, y0, s)
+        return CameraFrame(bgr_to_qimage(view), dets, disp_calib, self.camera.fps,
+                           f"WEBCAM {w}×{h}")
+
+    def set_center(self, x: float, y: float) -> None:
+        """Clic sur l'image affichée → centre du moyeu (coordonnées pleine résolution)."""
+        view = getattr(self, "_view", None)
+        if view is not None:
+            x0, y0, s = view
+            self.camera.set_center(x0 + x / s, y0 + y / s)
+
+    @property
+    def spoke_estimate(self):
+        sc = self.camera.spokes
+        return sc.estimate, sc.confidence
+
+    def apply(self, spoke: int, turns: float) -> None:
+        """Sur le banc réel, c'est l'opérateur qui tourne l'écrou."""
+
+    def new_wheel(self) -> None:
+        self.camera.spokes.reset()
+
+    def fast_mapping(self, *_, **__):
+        return []
+
+    def status(self):
+        s = self.serial
+        if s.error:
+            sensors = (f"{self.cfg.port} · erreur", theme.LOOSEN)
+        elif not s.connected:
+            sensors = (f"{self.cfg.port} · connexion…", theme.WARN)
+        else:
+            fmt = "brut" if s.raw_format else "lissé"
+            sensors = (f"{self.cfg.port} · {s.rate:.0f} Hz · {fmt}",
+                       theme.TIGHTEN if s.rate > 5 else theme.WARN)
+        c = self.camera
+        if c.error:
+            camera = (c.error, theme.LOOSEN)
+        elif c.calib is None:
+            camera = ("recherche de la jante…", theme.WARN)
+        else:
+            camera = (f"{c.fps:.0f} ips · " + ("repère suivi" if self.tracked else "repère perdu"),
+                      theme.TIGHTEN if self.tracked else theme.WARN)
+        return {"sensors": sensors, "camera": camera, "mode": ("banc réel", theme.TIGHTEN)}
+
+    def close(self) -> None:
+        self.serial.stop()
+        self.camera.stop()
