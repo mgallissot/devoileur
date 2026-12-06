@@ -1,0 +1,121 @@
+# Dévoileur
+
+Assistant de dévoilage de roue de vélo : trois capteurs VL6180X, une webcam
+avec un marqueur ArUco et une interface graphique qui indique à l'opérateur,
+**rayon par rayon**, quoi serrer ou desserrer.
+
+> **Version 0.1 — maquette.** Toute l'interface fonctionne déjà, mais sur un
+> **banc simulé** : roue voilée virtuelle, capteurs bruités, opérateur virtuel.
+> La caméra est synthétique, mais elle affiche un vrai marqueur ArUco que
+> OpenCV détecte réellement.
+
+![Phase de correction](docs/maquette-correction.png)
+
+## Installation
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+Python 3.10 ou plus récent. Dépendances : PyQt5, NumPy, OpenCV (≥ 4.7 pour
+l'API `ArucoDetector`) et pyserial.
+
+## Lancement
+
+```powershell
+.venv\Scripts\python -m devoileur                     # démo complète, en boucle
+.venv\Scripts\python -m devoileur --phase correction  # aller directement à une étape
+.venv\Scripts\python -m devoileur --camera 0          # afficher la vraie webcam
+.venv\Scripts\python -m devoileur --screenshot capture.png --delay 5
+```
+
+Dans la maquette, les étapes du fil d'Ariane (en haut) sont cliquables.
+Dans la vue 3D : glisser pour tourner autour de la roue, molette pour zoomer,
+double-clic pour revenir à la vue initiale.
+
+## Déroulé d'un dévoilage
+
+| # | Étape | Ce que fait l'opérateur | Ce que fait le logiciel |
+|---|-------|-------------------------|-------------------------|
+| 1 | Initialisation | Amène le marqueur ArUco face aux capteurs | Affiche l'écart en degrés et définit l'origine à 0° |
+| 2 | Rotation | Fait tourner la roue | Lui indique s'il va trop vite ou trop lentement, compte les rayons sur un tour |
+| 3 | Cartographie | Continue de tourner | Range chaque mesure par angle, s'arrête après ≥ 2 tours et ≥ 97 % de couverture |
+| 4 | Correction | Amène chaque rayon désigné sous les capteurs et tourne l'écrou | Calcule les actions et suit leur avancement |
+| 5 | Vérification | Refait tourner la roue | Refait la carte : si la roue est dans la tolérance, c'est fini, sinon nouvelle itération |
+
+## Interface
+
+* **Bandeau** : la consigne en cours en grand, la progression, le conseil de
+  vitesse, et l'action principale.
+* **Caméra** : l'image avec la détection ArUco, le centre du moyeu, la
+  direction des capteurs et l'angle *repère → capteurs*.
+* **Repère & vitesse** : un cadran schématique (capteurs fixes, marqueur qui
+  tourne, écart signé, rayon actuellement sous les capteurs) et la jauge de
+  vitesse avec sa zone conseillée.
+* **Vue 3D** : la jante déformée (écarts exagérés ×20/×50/×100), colorée en
+  bleu quand elle part à gauche et en ambre quand elle part à droite. Les
+  rayons à corriger sont en vert (serrer) ou en rose (desserrer). Les capteurs
+  sont fixes et la roue tourne avec l'angle mesuré.
+* **Profil déroulé** : le voile et le saut sur 360° à partir du repère, avec
+  la bande de tolérance, les zones pas encore mesurées (hachurées) et le
+  profil prévu après corrections (pointillés).
+* **Capteurs / État / Corrections / Journal** : les valeurs brutes, les écarts
+  crête-à-crête, la couverture, l'itération, la liste des actions et
+  l'historique.
+
+## Principes de calcul
+
+**Équilibrer, pas centrer.** Les capteurs ne sont pas centrés sur la jante.
+Le voile se calcule par `(gauche − droite) / 2`, puis on retire la moyenne
+sur le tour. Le modèle d'influence des rayons est lui aussi centré. On
+corrige donc les *variations* le long de la jante, quel que soit l'offset des
+capteurs. Un test vérifie que décaler les capteurs ne change pas le profil.
+
+**Conventions** (voir `devoileur/model.py`) :
+
+* Les angles sont en degrés, dans le sens trigonométrique vu de la caméra.
+* Le rayon 01 porte le marqueur et sert d'origine (φ = 0) dans le repère roue.
+* Un voile positif signifie que la jante part vers le capteur droit. Un saut
+  positif signifie une bosse vers l'extérieur.
+* Les rayons 01, 03, 05… sont côté gauche et les rayons 02, 04, 06… côté droit.
+
+**Solveur** (`devoileur/solver.py`) : moindres carrés régularisés sur le voile
+et le saut à partir d'une matrice d'influence (gaussienne de largeur ~1,6
+espacement de rayons). Il se fait en deux passes pour ne garder que les
+**10 rayons les plus utiles**. Les résultats sont arrondis au **⅛ de tour**. Ce
+qu'il reste est traité à l'itération suivante. Sur les roues simulées (dont le
+modèle diffère volontairement de celui du solveur), la roue passe sous
+0,5 mm de voile et 0,6 mm de saut en 2 à 4 itérations.
+
+## Organisation du code
+
+```
+devoileur/
+  __main__.py      point d'entrée et options de ligne de commande
+  app.py           fenêtre principale et machine à états des étapes
+  config.py        tolérances, vitesses, critères de cartographie
+  model.py         géométrie de la roue, conventions, modèle d'influence
+  mapping.py       cartographie angulaire multi-tours
+  solver.py        calcul des corrections rayon par rayon
+  simulator.py     banc virtuel (roue, capteurs, opérateur)
+  vision.py        ArUco, calibration de l'image, caméra synthétique, webcam
+  theme.py         palette, polices, feuille de style
+  widgets/         composants dessinés avec QPainter (3D, cadran, graphiques…)
+tests/             tests du cœur de calcul : python -m unittest
+```
+
+## Prochaines étapes
+
+1. **Liaison série avec l'Arduino** : le firmware actuel (`unveiler`) envoie
+   `saut`/`voile` déjà filtrés et remis à zéro. Pour l'application, il vaut
+   mieux qu'il envoie les **distances brutes** `g:…, d:…, s:…` avec un
+   horodatage, et laisser le PC filtrer et équilibrer.
+2. **Calibration caméra** : cliquer le centre du moyeu et le bord de la jante
+   pour obtenir `CameraCalibration`. À terme, l'estimer automatiquement
+   (cercle de Hough).
+3. **Suivi angulaire robuste** : compter les rayons par flux optique quand le
+   marqueur est masqué, et fusionner avec la détection ArUco.
+4. **Identification du modèle** : mesurer l'effet réel de chaque correction
+   pour ajuster le gain en mm par tour de la roue en cours.
+5. **Écran de réglages** : nombre de rayons, sens de croisement, tolérances.
