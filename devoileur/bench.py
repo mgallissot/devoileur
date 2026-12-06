@@ -109,6 +109,9 @@ class SimBench:
     def apply(self, spoke: int, turns: float) -> None:
         self.sim.apply(spoke, turns)
 
+    def reset_sensors(self) -> None:
+        """Sans objet en simulation."""
+
     def new_wheel(self) -> None:
         self.seed += 1
         self.sim = WheelSimulator(self.geom, self.seed)

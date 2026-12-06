@@ -298,6 +298,8 @@ class MainWindow(QMainWindow):
             self.rotation_turns = 0.0
             self.map.reset()
         elif phase in (Phase.MAPPING, Phase.VERIFY):
+            if phase == Phase.VERIFY:
+                self.bench.reset_sensors()
             self.map.reset()
         elif phase == Phase.CORRECTION:
             self.done = set()
@@ -322,6 +324,7 @@ class MainWindow(QMainWindow):
 
     def restart(self) -> None:
         """Nouvelle roue (nouveau tirage de voile dans la simulation)."""
+        self.bench.reset_sensors()
         self.bench.new_wheel()
         self.spokes_confirmed = self._spokes_forced
         self.geom.count_known = self._spokes_forced
@@ -341,6 +344,7 @@ class MainWindow(QMainWindow):
         elif self.phase == Phase.DONE:
             self.restart()
         elif self.phase in (Phase.ROTATION, Phase.MAPPING, Phase.VERIFY):
+            self.bench.reset_sensors()
             self.map.reset()
             self.rotation_turns = 0.0
 
@@ -418,6 +422,8 @@ class MainWindow(QMainWindow):
                          f"{float(msg.split()[2]):+.1f}°", theme.ACCENT)
             elif msg.startswith("# SILENCE"):
                 self.log("Capteurs muets depuis 2 s : redémarrage de l'Arduino", theme.LOOSEN)
+            elif msg.startswith("# RESET"):
+                self.log("Redémarrage des capteurs…", theme.ACCENT)
             elif msg.startswith("# RECONNEXION"):
                 self.log("Capteurs reconnectés", theme.TIGHTEN)
             elif msg.startswith("# REINIT"):

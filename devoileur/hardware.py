@@ -178,15 +178,18 @@ class ClockSync:
 class SerialSensors(threading.Thread):
     """Lecture continue du port série ; les mesures arrivent dans :attr:`queue`.
 
-    Chien de garde : si plus aucune mesure n'arrive pendant ``SILENCE_S``
-    (bus I2C bloqué que le firmware n'a pas su relancer, Arduino figé...),
-    le port est refermé puis rouvert, ce qui **redémarre l'Arduino** (signal
-    DTR) et donc réinitialise les capteurs. Même chose si le câble est
-    débranché : on réessaie chaque seconde. Messages « # SILENCE » et
-    « # RECONNEXION » pour le journal.
+    Chien de garde : si plus aucune mesure **valide** n'arrive pendant
+    ``SILENCE_S`` (bus I2C bloqué que le firmware n'a pas su relancer,
+    Arduino figé, capteurs qui ne renvoient plus que -1...), le port est
+    refermé puis rouvert, ce qui **redémarre l'Arduino** (signal DTR) et donc
+    réinitialise les capteurs ; au plus une fois toutes les ``RESET_BACKOFF_S``.
+    :meth:`reset` fait la même chose à la demande (boutons « Recommencer »...).
+    Câble débranché : on réessaie chaque seconde. Messages « # SILENCE »,
+    « # RESET » et « # RECONNEXION » pour le journal.
     """
 
     SILENCE_S = 2.0
+    RESET_BACKOFF_S = 8.0
 
     def __init__(self, port: str, baud: int = 115200):
         super().__init__(daemon=True)
@@ -199,6 +202,12 @@ class SerialSensors(threading.Thread):
         self.invalid = 0
         self.error = ""
         self._stop = threading.Event()
+        self._reset = threading.Event()
+        self._last_reset = -1e9
+
+    def reset(self) -> None:
+        """Redémarre l'Arduino (et ses capteurs) en rouvrant le port série."""
+        self._reset.set()
 
     def run(self) -> None:
         import serial
@@ -212,6 +221,11 @@ class SerialSensors(threading.Thread):
                 continue
             self.error = ""
             if not first:
+                # impulsion sur DTR = bouton reset du Nano (rouvrir le port ne suffit pas sous Windows)
+                ser.dtr = False
+                time.sleep(0.1)
+                ser.dtr = True
+                ser.reset_input_buffer()
                 self.events.put("# RECONNEXION")
             first = False
             self.connected = True
@@ -228,12 +242,19 @@ class SerialSensors(threading.Thread):
         last_dev = None
         last_data = time.perf_counter() + 3.0  # le temps que l'Arduino démarre
         while not self._stop.is_set():
+            if self._reset.is_set():
+                self._reset.clear()
+                self._last_reset = time.perf_counter()
+                self.events.put("# RESET")
+                return
             try:
                 line = ser.readline().decode("ascii", "replace").strip()
             except Exception as exc:  # noqa: BLE001 — câble débranché…
                 self.error = str(exc)
                 return
-            if time.perf_counter() - last_data > self.SILENCE_S:
+            now = time.perf_counter()
+            if now - last_data > self.SILENCE_S and now - self._last_reset > self.RESET_BACKOFF_S:
+                self._last_reset = now
                 self.events.put("# SILENCE")
                 return
             if not line:
@@ -243,7 +264,6 @@ class SerialSensors(threading.Thread):
             if parsed is None:
                 self.events.put(line)        # BOUTON, « # … », « --- ZERO --- »
                 continue
-            last_data = t_arrival
             arrivals.append(t_arrival)
             span = arrivals[-1] - arrivals[0]
             if span > 0.5:
@@ -251,6 +271,7 @@ class SerialSensors(threading.Thread):
             if parsed == INVALID:
                 self.invalid += 1
                 continue
+            last_data = t_arrival                # mesure valide : capteurs vivants
             lat, rad, tiles, t_dev = parsed
             self.raw_format = t_dev is not None
             if t_dev is not None:
@@ -893,6 +914,11 @@ class RealBench:
 
     def apply(self, spoke: int, turns: float) -> None:
         """Sur le banc réel, c'est l'opérateur qui tourne l'écrou."""
+
+    def reset_sensors(self) -> None:
+        """Redémarre l'Arduino et ses capteurs (~2 s sans mesures)."""
+        self.serial.reset()
+        self._pending.clear()
 
     def new_wheel(self) -> None:
         self.camera.spokes.reset()
