@@ -396,8 +396,13 @@ class MainWindow(QMainWindow):
         for s in self.bench.poll(dt, mode, target):
             self._on_sample(s)
         for msg in getattr(self.bench, "messages", [])[:]:
-            if "ZERO" in msg:
+            if msg == "BOUTON":
+                self.log("Bouton du banc", theme.ACCENT)
+                self._primary_clicked()
+            elif "ZERO" in msg:
                 self.log("Zéro capteurs (bouton de l'Arduino)", theme.WARN)
+            elif msg.startswith("# ERREUR"):
+                self.log(msg[2:], theme.LOOSEN)
             self.bench.messages.remove(msg)
         self._ui_acc += dt
         if self._ui_acc >= UI_DT:

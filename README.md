@@ -36,13 +36,24 @@ l'API `ArucoDetector`) et pyserial.
 .venv\Scripts\python -m devoileur --reel --port COM5 --rayons 28 --rayon-repere droite
 ```
 
-* **Capteurs** : le firmware actuel du projet `unveiler` est accepté tel quel
-  (`saut:… voile:…`). Son lissage retarde la mesure d'environ 0,25 s, ce que
-  le logiciel compense. Le format brut `g:… d:… s:…` est aussi accepté et il
-  est recommandé.
-* **Marqueurs** : l'ID 0 sur un rayon et l'ID 1 sur le support des capteurs
-  (voir [docs/marqueurs_aruco.pdf](docs/marqueurs_aruco.pdf), généré par
-  `tools/generate_markers.py`).
+* **Capteurs** : firmware v2 du projet `unveiler`. Les trois VL6180X mesurent
+  en parallèle en mode continu (~100 Hz). Chaque ligne `t:<ms> g:<mm> d:<mm> s:<mm>`
+  donne les distances brutes, datées par l'Arduino. Le PC recale cette heure
+  sur la sienne, sans être gêné par les paquets USB, puis moyenne les mesures
+  par angle. Le bouton D5 envoie `BOUTON`, qui valide l'étape en cours (par
+  exemple « Fait » sur un rayon) sans toucher le clavier. L'ancien format
+  lissé `saut:… voile:…` reste accepté, avec une compensation de son retard.
+* **Marqueurs** : quatre marqueurs de 40 mm sur la roue et un sur le support
+  des capteurs, à imprimer depuis
+  [docs/marqueurs_aruco.pdf](docs/marqueurs_aruco.pdf), généré par
+  `tools/generate_markers.py`.
+  * L'ID 0 marque le rayon 01, qui sert d'origine.
+  * Les ID 2, 3 et 4 se collent librement sur d'autres rayons, environ tous
+    les 90°. Le logiciel apprend leur décalage quand ils sont vus en même
+    temps que l'ID 0.
+  * L'angle de la roue est la moyenne des marqueurs visibles qui
+    s'accordent. Une fausse détection est donc écartée par vote.
+  * L'ID 1 indique la position des capteurs.
 * **Calibration automatique** : la jante est trouvée par transformée de Hough
   et les capteurs sont placés grâce à l'ID 1. Un clic sur l'image corrige le
   centre du moyeu.
@@ -128,12 +139,10 @@ tests/             tests du cœur de calcul : python -m unittest
 
 ## Prochaines étapes
 
-1. **Firmware** : envoyer les **distances brutes** `g:… d:… s:…` plutôt que
-   les valeurs lissées, pour supprimer le retard de ~0,25 s.
-2. **Calibration caméra** : ajuster une ellipse sur la trajectoire de l'ID 0
+1. **Calibration caméra** : ajuster une ellipse sur la trajectoire de l'ID 0
    pour corriger une caméra placée de biais.
-3. **Suivi angulaire robuste** : compter les rayons par flux optique quand le
+2. **Suivi angulaire robuste** : compter les rayons par flux optique quand le
    marqueur est masqué, et fusionner avec la détection ArUco.
-4. **Identification du modèle** : mesurer l'effet réel de chaque correction
+3. **Identification du modèle** : mesurer l'effet réel de chaque correction
    pour ajuster le gain en mm par tour de la roue en cours.
-5. **Écran de réglages** : nombre de rayons, sens de croisement, tolérances.
+4. **Écran de réglages** : nombre de rayons, sens de croisement, tolérances.

@@ -20,8 +20,11 @@ Calibration automatique
 * centre et rayon de la jante : transformée de Hough sur les premières images
   (un clic sur l'image permet de corriger le centre) ;
 * position des capteurs : angle du marqueur ID 1 collé sur leur support ;
-* angle de la roue : angle du marqueur ID 0 (rayon 01), interpolé entre deux
-  détections et extrapolé brièvement quand il est masqué ;
+* angle de la roue : jusqu'à 4 marqueurs sur la roue. L'ID 0 (rayon 01) est
+  l'origine ; les décalages des ID 2, 3, 4 (collés n'importe où) sont appris
+  automatiquement quand ils sont vus en même temps que l'ID 0. L'angle est
+  ensuite la moyenne de tous les marqueurs visibles, interpolé entre deux
+  images et extrapolé brièvement si tout est masqué ;
 * nombre de rayons : profil d'intensité sur un anneau proche de la jante,
   accumulé dans le repère de la roue pendant la rotation (le décor s'efface,
   les rayons se renforcent), puis analyse de Fourier.
@@ -45,8 +48,9 @@ from .bench import CameraFrame, Sample
 from .model import WheelGeometry, wrap180
 from .vision import CameraCalibration, bgr_to_qimage
 
-MARKER_WHEEL = 0      # sur le rayon 01
-MARKER_SENSORS = 1    # sur le support des capteurs
+MARKER_WHEEL = 0                  # origine : sur le rayon 01
+WHEEL_MARKERS = (0, 2, 3, 4)      # tous les marqueurs collés sur la roue
+MARKER_SENSORS = 1                # sur le support des capteurs
 PLAUSIBLE_SPOKES = (20, 24, 28, 32, 36, 40, 48)
 DISPLAY_WIDTH = 800   # largeur de l'image affichée (recadrée sur la roue)
 
@@ -55,16 +59,47 @@ DISPLAY_WIDTH = 800   # largeur de l'image affichée (recadrée sur la roue)
 # Capteurs
 # ======================================================================
 _PAIR = re.compile(r"([A-Za-z]+)\s*:\s*(-?\d+(?:\.\d+)?)")
+INVALID = "invalide"
 
 
 def parse_line(line: str):
-    """Ligne série → (lat_raw, rad_raw, valeurs affichées) ou None."""
+    """Ligne série → mesure, :data:`INVALID`, ou ``None`` (message, pas une mesure).
+
+    Une mesure est ``(lat_raw, rad_raw, valeurs affichées, t_arduino_s | None)``.
+    Firmware v2 : ``t:<ms> g:<mm> d:<mm> s:<mm>`` (−1 = invalide).
+    Firmware v1 : ``saut:… voile:…`` (lissé, sans horodatage).
+    """
     v = {k.lower(): float(x) for k, x in _PAIR.findall(line)}
     if {"g", "d", "s"} <= v.keys():
-        return (v["g"] - v["d"]) / 2, -v["s"], (v["g"], v["d"], v["s"])
+        if min(v["g"], v["d"], v["s"]) < 0:
+            return INVALID
+        t = v["t"] / 1000.0 if "t" in v else None
+        return (v["g"] - v["d"]) / 2, -v["s"], (v["g"], v["d"], v["s"]), t
     if {"voile", "saut"} <= v.keys():
-        return v["voile"], -v["saut"], (v["voile"], v["saut"], v.get("voilepp", 0.0))
+        return v["voile"], -v["saut"], (v["voile"], v["saut"], v.get("voilepp", 0.0)), None
     return None
+
+
+class ClockSync:
+    """Convertit l'horloge de l'Arduino (millis) en horloge du PC.
+
+    Le décalage retenu est le plus petit écart (arrivée PC − heure Arduino)
+    sur les ~3 dernières secondes : c'est la ligne qui a traversé l'USB le plus
+    vite. La fenêtre glissante suit la dérive entre les deux quartz et un
+    redémarrage de l'Arduino.
+    """
+
+    def __init__(self, window: int = 300):
+        self._cands: deque = deque(maxlen=window)
+        self.offset: float | None = None
+
+    def to_pc(self, t_dev: float, t_arrival: float) -> float:
+        cand = t_arrival - t_dev
+        if self._cands and cand - min(self._cands) > 1.0:
+            self._cands.clear()                      # Arduino redémarré (millis repart à 0)
+        self._cands.append(cand)
+        self.offset = min(self._cands)
+        return t_dev + self.offset
 
 
 class SerialSensors(threading.Thread):
@@ -78,6 +113,7 @@ class SerialSensors(threading.Thread):
         self.connected = False
         self.raw_format = False
         self.rate = 0.0
+        self.invalid = 0
         self.error = ""
         self._stop = threading.Event()
 
@@ -89,7 +125,8 @@ class SerialSensors(threading.Thread):
             self.error = str(exc)
             return
         self.connected = True
-        arrivals: deque = deque(maxlen=60)
+        arrivals: deque = deque(maxlen=200)
+        clock = ClockSync()
         t_est = None
         with ser:
             while not self._stop.is_set():
@@ -103,19 +140,26 @@ class SerialSensors(threading.Thread):
                 t_arrival = time.perf_counter()
                 parsed = parse_line(line)
                 if parsed is None:
-                    self.events.put(line)        # « --- ZERO --- », messages de démarrage…
+                    self.events.put(line)        # BOUTON, « # … », « --- ZERO --- »
                     continue
-                self.raw_format = "g:" in line
-                # Débit sur une fenêtre glissante (les lignes arrivent parfois par paquets
-                # via l'USB) ; on redate les mesures à cadence régulière, sans s'écarter
-                # de plus de 150 ms de l'heure d'arrivée.
                 arrivals.append(t_arrival)
                 span = arrivals[-1] - arrivals[0]
                 if span > 0.5:
                     self.rate = (len(arrivals) - 1) / span
-                period = 1.0 / self.rate if self.rate > 1 else 0.045
-                t_est = t_arrival if t_est is None else                     min(t_arrival, max(t_est + period, t_arrival - 0.15))
-                self.queue.put((t_est, *parsed))
+                if parsed == INVALID:
+                    self.invalid += 1
+                    continue
+                lat, rad, tiles, t_dev = parsed
+                self.raw_format = t_dev is not None
+                if t_dev is not None:
+                    t_est = clock.to_pc(t_dev, t_arrival)
+                else:
+                    # firmware v1 sans horodatage : on redate à cadence régulière
+                    # (les lignes arrivent parfois par paquets via l'USB)
+                    period = 1.0 / self.rate if self.rate > 1 else 0.045
+                    t_est = t_arrival if t_est is None else \
+                        min(t_arrival, max(t_est + period, t_arrival - 0.15))
+                self.queue.put((t_est, lat, rad, tiles))
 
     def stop(self) -> None:
         self._stop.set()
@@ -138,6 +182,8 @@ def make_detector() -> cv2.aruco.ArucoDetector:
     p.minMarkerPerimeterRate = 0.03
     p.maxMarkerPerimeterRate = 0.5
     p.polygonalApproxAccuracyRate = 0.06
+    # 1.0 = indispensable avec les marqueurs de 20 mm ; avec des marqueurs de
+    # 40 mm on peut redescendre à 0.6 (moins de faux marqueurs dans le décor).
     p.errorCorrectionRate = 1.0
     p.perspectiveRemovePixelPerCell = 4
     p.perspectiveRemoveIgnoredMarginPerCell = 0.25
@@ -200,6 +246,56 @@ class SpokeCounter:
         self.estimate, self.confidence = best, float(scores[best] / noise)
 
 
+def circular_mean(angles_deg) -> float:
+    a = np.radians(np.asarray(angles_deg, dtype=float))
+    return float(np.degrees(np.arctan2(np.sin(a).mean(), np.cos(a).mean())) % 360)
+
+
+class MarkerSet:
+    """Fusion des marqueurs de roue (ID 0 = origine, ID 2-4 = décalage appris)."""
+
+    MIN_SAMPLES = 8          # observations conjointes avec l'ID 0 avant d'utiliser un marqueur
+    MAX_RESIDUAL_DEG = 6.0   # au-delà, la détection est jugée fausse et ignorée
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.samples: dict[int, deque] = {}
+
+    def offset(self, marker_id: int) -> float | None:
+        """Angle du marqueur dans le repère roue (0 pour l'ID 0), None si pas encore appris."""
+        if marker_id == MARKER_WHEEL:
+            return 0.0
+        s = self.samples.get(marker_id)
+        if s is None or len(s) < self.MIN_SAMPLES:
+            return None
+        ref = s[-1]   # médiane circulaire autour d'une valeur de référence
+        return (ref + float(np.median(wrap180(np.array(s) - ref)))) % 360
+
+    @property
+    def known(self) -> list[int]:
+        return [i for i in WHEEL_MARKERS if self.offset(i) is not None]
+
+    def wheel_angle(self, angles: dict[int, float]) -> float | None:
+        """Angle monde du rayon 01 à partir des marqueurs vus sur une image."""
+        if MARKER_WHEEL in angles:
+            a0 = angles[MARKER_WHEEL]
+            for i, a in angles.items():
+                if i != MARKER_WHEEL:
+                    self.samples.setdefault(i, deque(maxlen=60)).append(
+                        float(wrap180(a - a0)) % 360)
+        estimates = [(a - self.offset(i)) % 360 for i, a in angles.items()
+                     if self.offset(i) is not None]
+        if not estimates:
+            return None
+        # vote : on garde le plus grand groupe d'estimations concordantes
+        # (une moyenne serait faussée par une seule fausse détection)
+        groups = [[e for e in estimates if abs(float(wrap180(e - ref))) <= self.MAX_RESIDUAL_DEG]
+                  for ref in estimates]
+        return circular_mean(max(groups, key=len))
+
+
 class CameraWorker(threading.Thread):
     """Capture + détection + calibration, publiés dans :attr:`latest`."""
 
@@ -211,6 +307,7 @@ class CameraWorker(threading.Thread):
         self.calib: CameraCalibration | None = None
         self.sensor_angle: float | None = None
         self.spokes = SpokeCounter()
+        self.markers = MarkerSet()
         self.count_spokes = True
         self.fps = 0.0
         self.resolution = (0, 0)
@@ -270,19 +367,19 @@ class CameraWorker(threading.Thread):
                 self.calib = CameraCalibration(cx, cy, r, 1.0)
 
     def _filter(self, corners, ids):
-        """Garde un seul ID 0 (sur la roue) et un seul ID 1."""
+        """Garde les marqueurs utiles, un seul par ID, ceux de la roue sur la roue."""
         if ids is None:
             return []
         best: dict[int, np.ndarray] = {}
         c = self.calib
         for cc, i in zip(corners, ids.flatten()):
             i = int(i)
-            if i not in (MARKER_WHEEL, MARKER_SENSORS):
+            if i not in WHEEL_MARKERS and i != MARKER_SENSORS:
                 continue
             q = cc.reshape(4, 2)
             if c is not None:
                 d = math.hypot(*(q.mean(axis=0) - (c.cx, c.cy))) / c.rim_radius_px
-                lo, hi = (0.2, 1.05) if i == MARKER_WHEEL else (0.7, 1.5)
+                lo, hi = (0.2, 1.05) if i in WHEEL_MARKERS else (0.7, 1.5)
                 if not lo <= d <= hi:
                     continue
             if i not in best:
@@ -293,15 +390,16 @@ class CameraWorker(threading.Thread):
         c = self.calib
         if c is None:
             return
-        for i, q in dets:
-            ang = c.angle_of(*q.mean(axis=0))
-            if i == MARKER_SENSORS:
-                self.sensor_angle = ang if self.sensor_angle is None else \
-                    (self.sensor_angle + 0.1 * float(wrap180(ang - self.sensor_angle))) % 360
-            else:
-                self.marker_events.put((t, ang))
-                if self.count_spokes:
-                    self.spokes.add(gray, c, ang)
+        angles = {i: c.angle_of(*q.mean(axis=0)) for i, q in dets}
+        if MARKER_SENSORS in angles:
+            ang = angles.pop(MARKER_SENSORS)
+            self.sensor_angle = ang if self.sensor_angle is None else \
+                (self.sensor_angle + 0.1 * float(wrap180(ang - self.sensor_angle))) % 360
+        wheel = self.markers.wheel_angle(angles)
+        if wheel is not None:
+            self.marker_events.put((t, wheel))
+            if self.count_spokes:
+                self.spokes.add(gray, c, wheel)
 
     def stop(self) -> None:
         self._stop.set()
@@ -357,7 +455,8 @@ class AngleTracker:
 class HardwareConfig:
     port: str = "COM4"
     camera: int = 0
-    sensor_lag_s: float = 0.25        # retard du lissage du firmware actuel
+    sensor_lag_s: float = 0.25        # retard du lissage du firmware v1
+    raw_lag_s: float = 0.006          # firmware v2 : milieu de la mesure (~5 ms) avant l'horodatage
     camera_latency_s: float = 0.06    # exposition + transfert d'une image
 
 
@@ -416,7 +515,7 @@ class RealBench:
         while not self.serial.queue.empty():
             t, lat, rad, tiles = self.serial.queue.get()
             self.tile_values = tiles
-            ts = t - self.cfg.sensor_lag_s
+            ts = t - (self.cfg.raw_lag_s if self.serial.raw_format else self.cfg.sensor_lag_s)
             a = self.tracker.angle_at(ts)
             phi = None if a is None else (self.geom.sensor_angle_deg - a) % 360
             sdt = 0.0 if self._last_t is None else t - self._last_t
@@ -466,6 +565,11 @@ class RealBench:
 
     def new_wheel(self) -> None:
         self.camera.spokes.reset()
+        self.camera.markers.reset()
+
+    @property
+    def markers_known(self) -> list[int]:
+        return self.camera.markers.known
 
     def fast_mapping(self, *_, **__):
         return []
@@ -486,7 +590,9 @@ class RealBench:
         elif c.calib is None:
             camera = ("recherche de la jante…", theme.WARN)
         else:
-            camera = (f"{c.fps:.0f} ips · " + ("repère suivi" if self.tracked else "repère perdu"),
+            n = len(c.markers.known)
+            camera = (f"{c.fps:.0f} ips · " + (f"roue suivie ({n} repère{'s' if n > 1 else ''})"
+                                               if self.tracked else "repère perdu"),
                       theme.TIGHTEN if self.tracked else theme.WARN)
         return {"sensors": sensors, "camera": camera, "mode": ("banc réel", theme.TIGHTEN)}
 
