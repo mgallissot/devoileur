@@ -188,14 +188,18 @@ class Wheel3DView(QWidget):
         (pa, pb), dep, _ = self._project(np.array([[0, 0, -70.0], [0, 0, 55.0]]))
         prims.append((dep.mean(), "line", (pa, pb, theme.qc("#c0c7d4", 220), 4.0)))
 
-        # marqueurs ArUco (à 60 % du rayon ; ID 0 = rayon 01, les autres à leur angle appris)
+        # marqueurs ArUco, posés SUR leur rayon (à 60 % du rayon de jante) : même angle et
+        # même profondeur que le rayon, qui part de la bride de son côté (gauche ou droite)
         for mid, (off, seen) in self.markers.items():
             ang = math.radians(self.rot_deg + off)
             b = g.bin_index(off)
+            spoke = g.spoke_at(off)
+            zf = g.flange_left_mm if g.side_of(spoke) < 0 else g.flange_right_mm
+            t = (0.6 * R - g.flange_radius_mm) / (R + rad[b] * ex - g.flange_radius_mm)
             mk = np.array([[0.6 * R * math.cos(ang), 0.6 * R * math.sin(ang),
-                            0.4 * g.flange_left_mm + 0.6 * lat[b] * ex]])
+                            zf * (1 - t) + lat[b] * ex * t]])
             pm, dm, sm = self._project(mk)
-            prims.append((dm[0] + 1, "marker", (pm[0], sm[0], mid, seen)))
+            prims.append((dm[0] + 1, "marker", (pm[0], sm[0], mid, seen, g.side_of(spoke))))
 
         # capteurs fixes + faisceaux vers la jante
         s_ang = math.radians(g.sensor_angle_deg)
@@ -272,7 +276,7 @@ class Wheel3DView(QWidget):
         p.setFont(theme.font(max(9, s * 0.95), QFont.Bold))
         p.drawText(QRectF(c.x() - s, c.y() - s, 2 * s, 2 * s), Qt.AlignCenter, name)
 
-    def _draw_marker(self, p, pos, scale, mid=0, seen=True):
+    def _draw_marker(self, p, pos, scale, mid=0, seen=True, side=-1):
         s = (9 if mid == 0 else 7) * scale / (self._f / self._dist)
         c = self._pt(pos)
         p.setPen(QPen(QColor(theme.ACCENT if seen else theme.TEXT_FAINT), 1.5))
@@ -283,10 +287,13 @@ class Wheel3DView(QWidget):
         q = s * 0.5
         for dx, dy in ((-1, -1), (1, 0), (0, 1), (-1, 1)):
             p.drawRect(QRectF(c.x() + dx * q - q / 2, c.y() + dy * q - q / 2, q, q))
-        p.setPen(QColor(theme.ACCENT if seen else theme.TEXT_FAINT))
+        col = QColor(theme.LEFT if side < 0 else theme.RIGHT)
+        if not seen:
+            col.setAlpha(120)
+        p.setPen(col)
         p.setFont(theme.font(9, QFont.Bold))
-        p.drawText(QRectF(c.x() + s + 2, c.y() - s - 12, 40, 14), Qt.AlignLeft,
-                   "ID 0" if mid == 0 else f"ID {mid}")
+        p.drawText(QRectF(c.x() + s + 2, c.y() - s - 12, 60, 14), Qt.AlignLeft,
+                   f"ID {mid} · {'G' if side < 0 else 'D'}")
 
     def _draw_floor(self, p, R):
         y0 = -R * 1.22
