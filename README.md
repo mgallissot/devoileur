@@ -36,8 +36,8 @@ l'API `ArucoDetector`) et pyserial.
 .venv\Scripts\python -m devoileur --reel --port COM5 --rayons 28 --rayon-repere droite
 ```
 
-* **Capteurs** : firmware v2 du dépôt [devoileur-firmware](https://github.com/mgallissot/devoileur-firmware). Les trois VL6180X mesurent
-  en parallèle en mode continu (~100 Hz). Chaque ligne `t:<ms> g:<mm> d:<mm> s:<mm>`
+* **Capteurs** : firmware v3 du dépôt [devoileur-firmware](https://github.com/mgallissot/devoileur-firmware). Les trois VL6180X mesurent
+  en parallèle (~80 à 100 Hz). Chaque ligne `t:<ms> g:<mm> d:<mm> s:<mm>`
   donne les distances brutes, datées par l'Arduino. Le PC recale cette heure
   sur la sienne, sans être gêné par les paquets USB, puis moyenne les mesures
   par angle. Le bouton D5 envoie `BOUTON`, qui valide l'étape en cours (par

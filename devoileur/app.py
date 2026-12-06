@@ -403,6 +403,16 @@ class MainWindow(QMainWindow):
                 self.log("Zéro capteurs (bouton de l'Arduino)", theme.WARN)
             elif msg.startswith("# ERREUR"):
                 self.log(msg[2:], theme.LOOSEN)
+            elif msg.startswith("# REINIT"):
+                self.log("Capteurs bloqués : réinitialisés par l'Arduino", theme.WARN)
+            elif msg.startswith("# stats"):
+                # « # stats relances:3 invalides:120 i2c:0 » : on signale ce qui augmente
+                vals = dict(kv.split(":") for kv in msg.split()[2:] if ":" in kv)
+                prev, self._fw_stats = getattr(self, "_fw_stats", {}), vals
+                if prev and (int(vals.get("relances", 0)) > int(prev.get("relances", 0)) or
+                             int(vals.get("i2c", 0)) > int(prev.get("i2c", 0))):
+                    self.log(f"Capteurs : {vals.get('relances')} relances, "
+                             f"{vals.get('i2c')} erreurs I2C depuis le démarrage", theme.WARN)
             self.bench.messages.remove(msg)
         self._ui_acc += dt
         if self._ui_acc >= UI_DT:
