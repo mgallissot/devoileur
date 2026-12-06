@@ -26,7 +26,6 @@ l'API `ArucoDetector`) et pyserial.
 ```powershell
 .venv\Scripts\python -m devoileur                     # démo complète, en boucle
 .venv\Scripts\python -m devoileur --phase correction  # aller directement à une étape
-.venv\Scripts\python -m devoileur --camera 0          # afficher la vraie webcam
 .venv\Scripts\python -m devoileur --screenshot capture.png --delay 5
 ```
 
