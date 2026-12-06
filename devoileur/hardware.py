@@ -464,6 +464,7 @@ class RealBench:
     """Banc réel : mêmes services que :class:`devoileur.bench.SimBench`."""
 
     virtual_operator = False
+    DISPLAY_ALPHA = 0.1      # lissage des tuiles capteurs (~0,1 s à 100 Hz)
 
     def __init__(self, geom: WheelGeometry, config: HardwareConfig):
         self.geom, self.cfg = geom, config
@@ -477,6 +478,7 @@ class RealBench:
         self.tracked = False
         self.speed = 0.0
         self._last_t: float | None = None
+        self._shown: tuple | None = None
         self.messages: list[str] = []
 
     @property
@@ -514,7 +516,13 @@ class RealBench:
         out = []
         while not self.serial.queue.empty():
             t, lat, rad, tiles = self.serial.queue.get()
-            self.tile_values = tiles
+            # Affichage seulement : lissage ~0,1 s pour que les dixièmes de mm soient
+            # lisibles malgré le bruit des mesures brutes (±1,5 mm, pas de 1 mm).
+            # La cartographie, elle, reçoit les mesures brutes et les moyenne par angle.
+            self.tile_values = tuple(
+                v if self._shown is None or abs(v - p) > 10 else p + self.DISPLAY_ALPHA * (v - p)
+                for v, p in zip(tiles, self._shown or tiles))
+            self._shown = self.tile_values
             ts = t - (self.cfg.raw_lag_s if self.serial.raw_format else self.cfg.sensor_lag_s)
             a = self.tracker.angle_at(ts)
             phi = None if a is None else (self.geom.sensor_angle_deg - a) % 360
