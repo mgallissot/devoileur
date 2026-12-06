@@ -354,6 +354,35 @@ class SpokeCounter:
         if len(self.visited) >= 16 and int(self.count[0]) % 5 == 0:
             self._estimate()
 
+    def grid_offset(self, n_spokes: int):
+        """Position de la grille des rayons dans le repère du marqueur ID 0.
+
+        Le profil de l'anneau est replié sur un espacement de rayon : les
+        rayons (traits fins, clairs ou sombres selon le fond) y forment un pic
+        étroit. Renvoie (δ, force) : le rayon 01 est à δ degrés de l'ID 0
+        (le marqueur n'est jamais collé pile sur l'axe du rayon) ; ``force``
+        = netteté du pic (≥ 4 : fiable). None tant qu'il n'y a pas d'image.
+        """
+        if self.count.max() < 3:
+            return None
+        ring = self.sum / np.maximum(self.count, 1)
+        k = 41
+        smooth = np.convolve(np.r_[ring[-k:], ring, ring[:k]], np.ones(k) / k, "same")[k:-k]
+        d = ring - smooth
+        m = 48
+        period = self.BINS / n_spokes
+        phase = ((np.arange(self.BINS) % period) / period * m).astype(int) % m
+        fold = np.bincount(phase, d, m) / np.maximum(np.bincount(phase, None, m), 1)
+        dev = fold - np.median(fold)
+        j = int(np.argmax(np.abs(dev)))
+        y0, y1, y2 = np.abs(dev[(j - 1) % m]), np.abs(dev[j]), np.abs(dev[(j + 1) % m])
+        den = y0 - 2 * y1 + y2
+        frac = j + (0.5 * (y0 - y2) / den if den != 0 else 0.0)
+        spacing = 360.0 / n_spokes
+        delta = float(wrap180((frac / m * spacing + spacing / 2) % spacing - spacing / 2))
+        strength = float(np.abs(dev[j]) / (np.std(np.delete(dev, [(j - 1) % m, j, (j + 1) % m])) + 1e-9))
+        return delta, strength
+
     def _estimate(self) -> None:
         ring = self.sum / np.maximum(self.count, 1)
         k = 41
@@ -395,6 +424,23 @@ class MarkerSet:
     @property
     def known(self) -> list[int]:
         return [i for i in WHEEL_MARKERS if self.offset(i) is not None]
+
+    @staticmethod
+    def snap(rel_deg: float, n_spokes: int, rule: str = "libre") -> tuple[int, float]:
+        """Rayon sur lequel est collé un marqueur à ``rel_deg`` du rayon 01.
+
+        Les rayons alternent gauche / droite : un marqueur sur un rayon du côté
+        opposé au rayon 01 est forcément à un nombre **impair** de rayons.
+        ``rule`` : « oppose » (impair), « meme » (pair) ou « libre » (le plus
+        proche). Renvoie (index du rayon, écart en espacements de rayon).
+        """
+        k = (rel_deg % 360.0) / (360.0 / n_spokes)
+        base = int(round(k))
+        if rule in ("oppose", "meme"):
+            want = 1 if rule == "oppose" else 0
+            if base % 2 != want:
+                base = base + 1 if k > base else base - 1
+        return base % n_spokes, float(k - base if abs(k - base) <= n_spokes / 2 else k - base - n_spokes)
 
     def wheel_angle(self, angles: dict[int, float]) -> float | None:
         """Angle monde du rayon 01 à partir des marqueurs vus sur une image."""
@@ -760,6 +806,7 @@ class HardwareConfig:
     sensor_lag_s: float = 0.25        # retard du lissage du firmware v1
     raw_lag_s: float = 0.006          # firmware v2 : milieu de la mesure (~5 ms) avant l'horodatage
     sensor_angle: float | None = None # imposée (--capteurs-angle) : l'ID 1 n'est pas recherché
+    marker_rule: str = "libre"        # ID 2-4 sur des rayons : « oppose » / « meme » côté que l'ID 0
 
 
 class RealBench:
@@ -784,6 +831,9 @@ class RealBench:
         self._last_t: float | None = None
         self._shown: tuple | None = None
         self._pending: deque = deque()     # (t, lat, rad) en attente d'un angle sûr
+        # décalage ID 0 → axe du rayon 01, mesuré sur la grille des rayons de l'image
+        self.grid_delta = 0.0
+        self.grid_locked = False
         self._sensors_reported = False
         self.messages: list[str] = []
 
@@ -803,9 +853,11 @@ class RealBench:
     def _sync_camera(self) -> None:
         """Transfère détections et calibration du fil caméra vers le suivi."""
         q = self.camera.marker_events
+        self._lock_grid()
         while not q.empty():
             t, ang, anchored, err = q.get()
-            self.tracker.add(t, ang, anchored, err)       # t = instant de prise de vue
+            # angle du rayon 01 lui-même (et non du centre du marqueur ID 0)
+            self.tracker.add(t, (ang + self.grid_delta) % 360, anchored, err)   # t = prise de vue
             if abs(err) >= 2.0:
                 self.messages.append(f"# ODO {err:+.1f}")
         self.camera.odometry.n_spokes = self.geom.n_spokes
@@ -815,6 +867,21 @@ class RealBench:
         if lock.locked and not self._sensors_reported:
             self.messages.append(f"# CAPTEURS {lock.angle:.1f} {lock.source}")
         self._sensors_reported = lock.locked
+
+    GRID_MIN_FRAMES = 20
+    GRID_MIN_STRENGTH = 4.0
+
+    def _lock_grid(self) -> None:
+        """Fige le décalage marqueur ID 0 → rayon 01 dès que la grille des rayons est nette."""
+        if self.grid_locked or not self.geom.count_known:
+            return
+        sc = self.camera.spokes
+        if sc.count.max() < self.GRID_MIN_FRAMES:
+            return
+        res = sc.grid_offset(self.geom.n_spokes)
+        if res is not None and res[1] >= self.GRID_MIN_STRENGTH:
+            self.grid_delta, self.grid_locked = res[0], True
+            self.messages.append(f"# GRILLE {res[0]:+.1f} {res[1]:.0f}")
 
     def poll(self, dt: float, mode: str, target: float | None) -> list[Sample]:
         self._sync_camera()
@@ -916,6 +983,7 @@ class RealBench:
     def new_wheel(self) -> None:
         self.camera.spokes.reset()
         self.camera.markers.reset()
+        self.grid_delta, self.grid_locked = 0.0, False
 
     @property
     def markers_known(self) -> list[int]:
@@ -930,14 +998,27 @@ class RealBench:
 
     @property
     def wheel_markers(self) -> dict[int, tuple[float, bool]]:
-        """{ID : (angle dans le repère roue, visible maintenant)} des marqueurs de roue connus."""
+        """{ID : (angle dans le repère roue, visible maintenant)} des marqueurs de roue connus.
+
+        Chaque marqueur est placé sur **son rayon** : nombre de rayons connu,
+        rayons alternés gauche / droite, et règle ``marker_rule`` (côté des
+        ID 2-4 par rapport à l'ID 0).
+        """
         latest = self.camera.latest
         seen = {i for i, _ in latest[2]} if latest else set()
+        g = self.geom
         out = {}
         for i in WHEEL_MARKERS:
             off = self.camera.markers.offset(i)
-            if off is not None:
-                out[i] = (off, i in seen)
+            if off is None:
+                continue
+            rel = (off - self.grid_delta) % 360          # par rapport à l'axe du rayon 01
+            if i == MARKER_WHEEL:
+                rel = 0.0
+            elif g.count_known:
+                spoke, _ = MarkerSet.snap(rel, g.n_spokes, self.cfg.marker_rule)
+                rel = spoke * g.spoke_spacing_deg
+            out[i] = (rel, i in seen)
         return out
 
     def fast_mapping(self, *_, **__):

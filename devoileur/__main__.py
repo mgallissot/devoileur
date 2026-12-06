@@ -35,6 +35,9 @@ def main(argv=None) -> int:
     parser.add_argument("--rayon-repere", choices=["gauche", "droite"], default=None,
                         help="côté (bride) du rayon qui porte le marqueur ID 0 "
                              "(défaut : dernier choix, modifiable dans l'interface)")
+    parser.add_argument("--reperes", choices=["oppose", "meme", "libre"], default=None,
+                        help="ID 2, 3, 4 collés sur des rayons du côté opposé à l'ID 0 / du même "
+                             "côté / n'importe où (défaut : dernier choix, sinon libre)")
     parser.add_argument("--jante", choices=["acier", "aluminium"], default="acier",
                         help="matériau de la jante (modèle mécanique ; défaut acier)")
     parser.add_argument("--roue", choices=["avant", "arriere"], default="avant",
@@ -63,7 +66,10 @@ def main(argv=None) -> int:
         geom.flange_left_mm, geom.flange_right_mm = -35.0, 35.0
     if args.reel:
         from .hardware import HardwareConfig
-        hardware = HardwareConfig(port=args.port, camera=args.camera)
+        if args.reperes:
+            update_bench_file(reperes=args.reperes)
+        hardware = HardwareConfig(port=args.port, camera=args.camera,
+                                  marker_rule=args.reperes or read_bench_file().get("reperes", "libre"))
         geom.sensor_angle_deg = 270.0          # capteurs en bas, affiné par le marqueur ID 1
         geom.n_spokes = args.rayons or 36
         geom.count_known = bool(args.rayons)   # sinon : compté par la caméra pendant la rotation

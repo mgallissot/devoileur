@@ -53,6 +53,14 @@ l'API `ArucoDetector`) et pyserial.
     temps que l'ID 0.
   * L'angle de la roue est la moyenne des marqueurs visibles qui
     s'accordent. Une fausse détection est donc écartée par vote.
+  * Chaque marqueur est **calé sur son rayon**. Le nombre de rayons est
+    connu, et les rayons alternent gauche/droite : un repère collé sur un
+    rayon du côté opposé à l'ID 0 est forcément à un nombre impair de
+    rayons. `--reperes oppose|meme|libre` (mémorisé) donne cette règle.
+  * L'axe exact du rayon 01 est mesuré sur l'image : le profil le long de la
+    jante, replié sur un espacement de rayon, montre où passent les rayons.
+    Le marqueur n'est jamais collé pile sur l'axe du rayon ; l'écart est
+    corrigé et affiché dans le journal.
   * L'ID 1 indique la position des capteurs. Dès qu'elle est stable
     (30 détections à moins de 0,6°), elle est **figée** et l'ID 1 n'est plus
     recherché. Elle est mémorisée dans `~/.devoileur/banc.json` avec le

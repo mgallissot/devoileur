@@ -470,6 +470,12 @@ class MainWindow(QMainWindow):
                 _, _, ang, *src = msg.split()
                 self.log(f"Capteurs figés à {float(ang):.1f}° ({' '.join(src)}) : l'ID 1 n'est plus recherché",
                          theme.TIGHTEN)
+            elif msg.startswith("# GRILLE"):
+                _, _, delta, force = msg.split()
+                self.log(f"Rayons repérés à l'image : le rayon 01 est à {delta}° du centre de l'ID 0 "
+                         f"(netteté {force})", theme.ACCENT)
+                if self.phase in (Phase.ROTATION, Phase.MAPPING, Phase.VERIFY):
+                    self.map.reset()          # repère roue recalé : on repart d'une carte propre
             elif msg.startswith("# ODO"):
                 self.log(f"Repère retrouvé : angle estimé par les rayons corrigé de "
                          f"{float(msg.split()[2]):+.1f}°", theme.ACCENT)

@@ -107,6 +107,33 @@ class SensorLockTests(unittest.TestCase):
         self.assertFalse(lock.locked)
 
 
+class SpokeLayoutTests(unittest.TestCase):
+    def test_snap_respects_alternating_sides(self):
+        sp = 360 / 28
+        # 7,4 espacements : le plus proche est le rayon 7 ; côté opposé = impair → 7
+        self.assertEqual(MarkerSet.snap(7.4 * sp, 28, "oppose")[0], 7)
+        # 8,4 espacements : le plus proche serait 8 (même côté que l'ID 0) → 9 si côté opposé
+        self.assertEqual(MarkerSet.snap(8.4 * sp, 28, "libre")[0], 8)
+        self.assertEqual(MarkerSet.snap(8.4 * sp, 28, "oppose")[0], 9)
+        self.assertEqual(MarkerSet.snap(7.6 * sp, 28, "meme")[0], 8)
+        self.assertEqual(MarkerSet.snap(-0.6 * sp, 28, "oppose")[0], 27)   # juste avant le rayon 01
+
+    def test_grid_offset_finds_spoke_01_axis(self):
+        from PyQt5.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        from devoileur.hardware import SpokeCounter
+        from devoileur.vision import SyntheticCamera, qimage_to_gray
+        cam = SyntheticCamera(28, 270.0)
+        sc = SpokeCounter()
+        for k in range(30):
+            rot = 10.0 + 12.0 * k
+            # marqueur ID 0 collé 4° avant l'axe de son rayon
+            sc.add(qimage_to_gray(cam.render(rot)), cam.calib, rot - 4.0)
+        delta, strength = sc.grid_offset(28)
+        self.assertAlmostEqual(delta, 4.0, delta=0.6)
+        self.assertGreater(strength, 4.0)
+
+
 class OdometryTests(unittest.TestCase):
     """Rotation mesurée sur les rayons, sur des images de synthèse."""
 
