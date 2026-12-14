@@ -35,9 +35,6 @@ def main(argv=None) -> int:
     parser.add_argument("--rayon-repere", choices=["gauche", "droite"], default=None,
                         help="côté (bride) du rayon qui porte le marqueur ID 0 "
                              "(défaut : dernier choix, modifiable dans l'interface)")
-    parser.add_argument("--reperes", choices=["oppose", "meme", "libre"], default=None,
-                        help="ID 2, 3, 4 collés sur des rayons du côté opposé à l'ID 0 / du même "
-                             "côté / n'importe où (défaut : dernier choix, sinon libre)")
     parser.add_argument("--jante", choices=["acier", "aluminium"], default="acier",
                         help="matériau de la jante (modèle mécanique ; défaut acier)")
     parser.add_argument("--roue", choices=["avant", "arriere"], default="avant",
@@ -58,6 +55,20 @@ def main(argv=None) -> int:
     app.setStyleSheet(theme.STYLESHEET)
 
     hardware = None
+    if args.reel:
+        # une seule instance sur le banc : la webcam, le micro et le port série
+        # ne peuvent être ouverts que par un programme à la fois
+        from PyQt5.QtCore import QLockFile
+        from PyQt5.QtWidgets import QMessageBox
+        from .config import BENCH_FILE
+        BENCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(BENCH_FILE.parent / "banc.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(100):
+            QMessageBox.warning(None, "Dévoileur",
+                                "Le dévoileur est déjà ouvert sur le banc.\n"
+                                "Fermez l'autre fenêtre (webcam, micro et capteurs y sont pris).")
+            return 1
     if args.rayon_repere:
         update_bench_file(rayon_repere=args.rayon_repere)
     side = args.rayon_repere or read_bench_file().get("rayon_repere", "gauche")
@@ -66,13 +77,13 @@ def main(argv=None) -> int:
         geom.flange_left_mm, geom.flange_right_mm = -35.0, 35.0
     if args.reel:
         from .hardware import HardwareConfig
-        if args.reperes:
-            update_bench_file(reperes=args.reperes)
-        hardware = HardwareConfig(port=args.port, camera=args.camera,
-                                  marker_rule=args.reperes or read_bench_file().get("reperes", "libre"))
+        hardware = HardwareConfig(port=args.port, camera=args.camera)
         geom.sensor_angle_deg = 270.0          # capteurs en bas, affiné par le marqueur ID 1
-        geom.n_spokes = args.rayons or 36
-        geom.count_known = bool(args.rayons)   # sinon : compté par la caméra pendant la rotation
+        # imposé (--rayons, ou mémorisé depuis la fenêtre « Nombre de rayons »),
+        # sinon compté par la caméra pendant la rotation
+        n = args.rayons or read_bench_file().get("rayons")
+        geom.n_spokes = int(n) if n else 36
+        geom.count_known = bool(n)
     elif args.rayons:
         geom.n_spokes = args.rayons
     if args.capteurs_angle is not None:

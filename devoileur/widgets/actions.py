@@ -15,7 +15,7 @@ class ActionRow(QWidget):
         super().__init__(parent)
         self.a = action
         self.state = "pending"   # pending | current | done
-        self.setFixedHeight(52)
+        self.setFixedHeight(68)
 
     def set_state(self, state: str) -> None:
         if state != self.state:
@@ -41,7 +41,7 @@ class ActionRow(QWidget):
         p.drawRoundedRect(r, 11, 11)
 
         # pastille n° rayon
-        c = QPointF(r.left() + 25, r.center().y())
+        c = QPointF(r.left() + 25, r.top() + 23)
         p.setPen(Qt.NoPen)
         fill = QColor(side)
         fill.setAlpha(45 if not done else 20)
@@ -55,24 +55,39 @@ class ActionRow(QWidget):
         x = r.left() + 52
         p.setFont(theme.font(14, QFont.DemiBold))
         p.setPen(QColor(theme.TEXT_FAINT) if done else act)
-        p.drawText(QRectF(x, r.top() + 6, 140, 20), Qt.AlignLeft | Qt.AlignVCenter,
-                   ("✓ " if done else "") + a.verb)
+        verb = ("✓ " if done else "") + a.verb
+        p.drawText(QRectF(x, r.top() + 6, 140, 20), Qt.AlignLeft | Qt.AlignVCenter, verb)
+        if a.tension is not None:          # tension du rayon : avant → prévue après
+            vx = x + p.fontMetrics().horizontalAdvance(verb) + 10
+            txt = f"{a.tension * 100:+.0f}" +                 (f"→{a.tension_after * 100:+.0f}" if a.tension_after is not None else "") + " %"
+            p.setFont(theme.font(11, QFont.DemiBold))
+            p.setPen(QColor(theme.TEXT_FAINT) if done else
+                     theme.tension_color(a.tension, 0.15, 255))
+            p.drawText(QRectF(vx, r.top() + 6, r.right() - 150 - vx, 20),
+                       Qt.AlignLeft | Qt.AlignVCenter, txt)
         p.setFont(theme.font(11))
         p.setPen(QColor(theme.TEXT_FAINT))
-        p.drawText(QRectF(x, r.top() + 26, 140, 16), Qt.AlignLeft | Qt.AlignVCenter,
-                   f"côté {a.side_name}" + ("  ·  en cours" if current else ""))
+        sub = f"côté {a.side_name}" + (f"  ·  {a.group}" if a.group else "") + \
+            ("  ·  en cours" if current else "")
+        if a.tension is not None:
+            sub += "  ·  tension avant→après"
+        p.drawText(QRectF(x, r.top() + 26, r.width() - x - 150, 16), Qt.AlignLeft | Qt.AlignVCenter, sub)
+        p.setFont(theme.font(11, QFont.DemiBold))
+        p.setPen(QColor(theme.TEXT_FAINT) if done else QColor(theme.TEXT_DIM))
+        p.drawText(QRectF(x, r.top() + 44, r.right() - x - 8, 16), Qt.AlignLeft | Qt.AlignVCenter,
+                   a.effect)
 
         # quantité
         p.setFont(theme.num_font(16))
         p.setPen(QColor(theme.TEXT_FAINT) if done else QColor(theme.TEXT))
-        p.drawText(QRectF(r.right() - 150, r.top(), 82, r.height()), Qt.AlignRight | Qt.AlignVCenter,
+        p.drawText(QRectF(r.right() - 150, r.top(), 82, 46), Qt.AlignRight | Qt.AlignVCenter,
                    a.amount)
 
         # jauge en huitièmes (8 pastilles = 1 tour)
         eighths = int(round(abs(a.turns) * 8))
         for k in range(8):
             px = r.right() - 58 + (k % 4) * 11
-            py = r.center().y() - 6 + (k // 4) * 11
+            py = r.top() + 23 - 6 + (k // 4) * 11
             on = k < eighths
             col = QColor(act if on else theme.SURFACE_3)
             if done and on:

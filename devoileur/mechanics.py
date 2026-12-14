@@ -144,6 +144,20 @@ class RimModel:
         f = self.foundation()
         return self._side(self.geom.flange_left_mm, *f), self._side(self.geom.flange_right_mm, *f)
 
+    def tension_rel_per_turn(self, nominal_n: float = 1000.0) -> np.ndarray:
+        """ΔT/T d'un tour d'écrou, pour chaque rayon.
+
+        ``nominal_n`` : tension du côté le plus tendu. L'autre côté s'en déduit
+        par l'équilibre latéral au moyeu (T_g·sin α_g = T_d·sin α_d) : sur une
+        roue arrière, le côté le plus incliné est le moins tendu.
+        """
+        left, right = self.sides()
+        s_min = min(left.sin_a, right.sin_a)
+        t_left, t_right = nominal_n * s_min / left.sin_a, nominal_n * s_min / right.sin_a
+        sides = self.geom.spoke_sides()
+        return np.where(sides < 0, left.tension_per_turn_n / t_left,
+                        right.tension_per_turn_n / t_right)
+
     @property
     def lat_mm_per_turn(self) -> float:
         left, right = self.sides()
@@ -213,6 +227,51 @@ class RimModel:
                 filt[m] = am @ x
             out.append(filt)
         return out[0], out[1]
+
+    def diagnose(self, before: tuple, after: tuple, turns: np.ndarray, max_shift_deg: float = 17.0):
+        """Les corrections ont-elles bougé la jante comme prévu ?
+
+        Compare la variation mesurée (après − avant, profils bruts) à la
+        variation prévue sous plusieurs hypothèses : configuration actuelle,
+        roue vue en miroir (numérotation à l'envers), décalage angulaire de
+        quelques degrés. Pour chacune, gain voile et gain saut ajustés (signe
+        libre) et part de la variation expliquée. Un gain de voile négatif
+        dans la bonne géométrie = côtés gauche/droite inversés ; un gain de
+        saut négatif = sens du saut inversé.
+        """
+        a_lat, a_rad = self.matrices()
+        n = self.geom.n_bins
+        bw = self.geom.bin_width_deg
+        preds = (a_lat @ turns, a_rad @ turns)
+        meas = []
+        for i in range(2):
+            d = np.asarray(after[i], float) - np.asarray(before[i], float)
+            meas.append(d)
+        m = np.isfinite(meas[0]) & np.isfinite(meas[1])
+        if m.sum() < n // 2:
+            return None
+        dl, dr = (d[m] - d[m].mean() for d in meas)
+        total = float(dl @ dl + dr @ dr)
+        if total <= 0:
+            return None
+        hyps = []
+        idx = np.arange(n)
+        for mirror in (False, True):
+            src = (n - 1 - idx) if mirror else idx
+            for sh in range(-int(max_shift_deg / bw), int(max_shift_deg / bw) + 1):
+                k = (src - sh) % n
+                pl, pr = preds[0][k][m], preds[1][k][m]
+                pl, pr = pl - pl.mean(), pr - pr.mean()
+                gl = float(dl @ pl / (pl @ pl)) if pl @ pl > 0 else 0.0
+                gr = float(dr @ pr / (pr @ pr)) if pr @ pr > 0 else 0.0
+                expl = (gl * gl * float(pl @ pl) + gr * gr * float(pr @ pr)) / total
+                hyps.append(dict(mirror=mirror, shift_deg=sh * bw, gain_lat=gl, gain_rad=gr,
+                                 explained=expl))
+        nominal = next(h for h in hyps if not h["mirror"] and h["shift_deg"] == 0)
+        best = max(hyps, key=lambda h: h["explained"])
+        pred_pp = float(np.ptp(preds[0][m])) if m.any() else 0.0
+        return dict(nominal=nominal, best=best, pred_lat_pp=pred_pp,
+                    meas_lat_pp=float(np.ptp(dl)), meas_rad_pp=float(np.ptp(dr)))
 
     def identify(self, before: tuple, after: tuple, turns: np.ndarray,
                  lo: float = 0.3, hi: float = 3.0) -> tuple[float, float]:

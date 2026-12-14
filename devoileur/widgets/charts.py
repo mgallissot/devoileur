@@ -35,15 +35,21 @@ class ProfileChart(QWidget):
         self.actions: dict[int, float] = {}
         self.markers: dict[int, tuple[float, bool]] = {0: (0.0, True)}
         self.raw = None
+        self.tension = None          # écarts relatifs de tension par rayon (NaN = non mesuré)
+        self.tension_pred = None     # écarts prévus après corrections
         self.setMinimumHeight(200)
 
     def set_data(self, lat, rad, pred_lat=None, pred_rad=None, cursor=None, actions=None,
-                 markers=None, raw=None):
+                 markers=None, raw=None, tension=None, tension_pred=None):
         """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus ;
         ``raw`` : (voile, saut) bruts quand ``lat``/``rad`` sont filtrés."""
         if markers:
             self.markers = markers
         self.raw = raw
+        n = self.geom.n_spokes
+        ok = lambda a: a is not None and len(a) == n and np.isfinite(a).any()  # noqa: E731
+        self.tension = tension if ok(tension) else None
+        self.tension_pred = tension_pred if ok(tension_pred) else None
         self.lat, self.rad = lat, rad
         self.pred_lat, self.pred_rad = pred_lat, pred_rad
         self.cursor = cursor
@@ -56,7 +62,13 @@ class ProfileChart(QWidget):
         left, right, top, bottom = 46, 10, 34, 24
         w = self.width() - left - right
         gap = 12
-        lane_h = (self.height() - top - bottom - gap) / 2
+        avail = self.height() - top - bottom
+        has_t = self.tension is not None
+        if has_t:                             # troisième couloir : tensions des rayons
+            lane_h = (avail - 2 * gap) * 0.34
+            t_h = avail - 2 * gap - 2 * lane_h
+        else:
+            lane_h = (avail - gap) / 2
         lanes = [
             (QRectF(left, top, w, lane_h), "VOILE", self.lat, self.pred_lat,
              self.s.lat_tolerance_mm, theme.ACCENT),
@@ -64,9 +76,16 @@ class ProfileChart(QWidget):
              self.s.rad_tolerance_mm, "#c79bff"),
         ]
         xs = lambda phi: left + w * (phi / 360.0)  # noqa: E731
+        # sens des écarts (conventions de model.py) : écrits dans chaque couloir
+        ways = (("▲ vers la DROITE", "▼ vers la GAUCHE"),
+                ("▲ bosse, vers l'EXTÉRIEUR", "▼ creux, vers le MOYEU"))
         for k, (rect, name, data, pred, tol, color) in enumerate(lanes):
             raw = None if self.raw is None else self.raw[k]
-            self._lane(p, rect, name, data, pred, tol, QColor(color), xs, raw)
+            self._lane(p, rect, name, data, pred, tol, QColor(color), xs, raw, ways[k])
+        if has_t:
+            t_rect = QRectF(left, top + 2 * (lane_h + gap), w, t_h)
+            self._tension_lane(p, t_rect, xs)
+            lanes.append((t_rect,))
 
         # rayons : trait vertical sur les deux couloirs + numéro dessous
         p.setFont(theme.num_font(10, QFont.Normal))
@@ -122,7 +141,7 @@ class ProfileChart(QWidget):
             p.setPen(Qt.NoPen)
             p.drawPolygon(QPolygonF([QPointF(x - 5, top), QPointF(x + 5, top), QPointF(x, top + 6)]))
 
-    def _lane(self, p, rect, name, data, pred, tol, color, xs, raw=None):
+    def _lane(self, p, rect, name, data, pred, tol, color, xs, raw=None, ways=None):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(theme.SURFACE_2))
         p.drawRoundedRect(rect, 8, 8)
@@ -155,6 +174,14 @@ class ProfileChart(QWidget):
         p.setFont(theme.font(10, QFont.Bold, spacing=1.3))
         p.drawText(QRectF(rect.left() + 10, rect.top() + 6, 300, 14), Qt.AlignLeft,
                    name + "  ·  mm" + ("  ·  filtré (mesure brute en pâle)" if raw is not None else ""))
+
+        if ways:                                  # sens : en haut / en bas, à droite du couloir
+            p.setFont(theme.font(10, QFont.Bold))
+            p.setPen(theme.qc("#ffffff", 150))
+            p.drawText(QRectF(rect.right() - 260, rect.top() + 5, 250, 14),
+                       Qt.AlignRight | Qt.AlignVCenter, ways[0])
+            p.drawText(QRectF(rect.right() - 260, rect.bottom() - 19, 250, 14),
+                       Qt.AlignRight | Qt.AlignVCenter, ways[1])
 
         phi = self.geom.bin_centers_deg()
         if raw is not None:                       # mesure brute, pâle
@@ -200,6 +227,50 @@ class ProfileChart(QWidget):
                 for b in seg[1:]:
                     path.lineTo(xs(phi[b]), ys(pred[b]))
                 p.drawPath(path)
+
+    def _tension_lane(self, p, rect, xs):
+        """Écart de tension de chaque rayon (barre à sa position), prévu après en pointillés."""
+        tol = self.s.tension_tolerance
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(theme.SURFACE_2))
+        p.drawRoundedRect(rect, 8, 8)
+        vals = [a for a in (self.tension, self.tension_pred) if a is not None]
+        finite = np.abs(np.concatenate(vals)[np.isfinite(np.concatenate(vals))])
+        vmax = max(tol * 1.6, float(finite.max()) * 1.15 if finite.size else 0)
+        ys = lambda v: rect.center().y() - (v / vmax) * rect.height() / 2 * 0.9  # noqa: E731
+        band = QRectF(rect.left(), ys(tol), rect.width(), ys(-tol) - ys(tol))
+        p.fillRect(band, theme.qc(theme.TIGHTEN, 22))
+        p.setPen(QPen(theme.qc("#ffffff", 30), 1, Qt.DashLine))
+        p.drawLine(QPointF(rect.left(), rect.center().y()), QPointF(rect.right(), rect.center().y()))
+        p.setFont(theme.num_font(10, QFont.Normal))
+        p.setPen(QColor(theme.TEXT_FAINT))
+        for v in (tol, -tol):
+            p.drawText(QRectF(0, ys(v) - 7, rect.left() - 8, 14), Qt.AlignRight | Qt.AlignVCenter,
+                       f"{v * 100:+.0f}%")
+        title = "TENSION  ·  % / moyenne du côté" +             ("  ·  prévu après en pointillés" if self.tension_pred is not None else "")
+        bw = max(3.0, rect.width() / self.geom.n_spokes * 0.45)
+        y0 = rect.center().y()
+        for i, a in enumerate(self.geom.spoke_angles_deg()):
+            x = xs(a)
+            d = self.tension[i]
+            if np.isfinite(d):
+                y = ys(d)
+                p.setPen(Qt.NoPen)
+                p.setBrush(theme.tension_color(d, tol, 235))
+                p.drawRect(QRectF(x - bw / 2, min(y, y0), bw, abs(y - y0)))
+            if self.tension_pred is not None and np.isfinite(self.tension_pred[i]):
+                yp = ys(self.tension_pred[i])
+                p.setPen(QPen(theme.qc("#ffffff", 200), 1.6, Qt.DashLine))
+                p.drawLine(QPointF(x - bw * 0.9, yp), QPointF(x + bw * 0.9, yp))
+        # titre par-dessus les barres, sur un fond pour rester lisible
+        p.setFont(theme.font(10, QFont.Bold, spacing=1.3))
+        tw = p.fontMetrics().horizontalAdvance(title)
+        tag = QRectF(rect.left() + 6, rect.top() + 3, tw + 10, 16)
+        p.setPen(Qt.NoPen)
+        p.setBrush(theme.qc(theme.SURFACE_2, 225))
+        p.drawRoundedRect(tag, 4, 4)
+        p.setPen(QColor(theme.TAUT))
+        p.drawText(tag, Qt.AlignCenter, title)
 
     @staticmethod
     def _runs(mask: np.ndarray):

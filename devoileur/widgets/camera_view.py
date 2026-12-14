@@ -3,7 +3,7 @@
 import math
 
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
@@ -26,15 +26,11 @@ class CameraView(QWidget):
         self.source = "SIMULATION"
         self.fps = 0.0
         sp = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        sp.setHeightForWidth(True)
         self.setSizePolicy(sp)
-        self.setMinimumSize(320, 240)
+        self.setMinimumSize(320, 180)
 
-    def hasHeightForWidth(self) -> bool:
-        return True
-
-    def heightForWidth(self, w: int) -> int:
-        return int(w * 3 / 4)
+    def sizeHint(self):
+        return QSize(436, 327)
 
     def set_frame(self, image, detections, calib, sensor_angle, marker_angle, fps, source):
         self.image, self.detections, self.calib = image, detections, calib
@@ -57,7 +53,7 @@ class CameraView(QWidget):
             return
 
         iw, ih = self.image.width(), self.image.height()
-        k = max(outer.width() / iw, outer.height() / ih)  # remplit (recadre au besoin)
+        k = min(outer.width() / iw, outer.height() / ih)  # image entière (bandes au besoin)
         ox = (outer.width() - iw * k) / 2
         oy = (outer.height() - ih * k) / 2
         p.drawImage(QRectF(ox, oy, iw * k, ih * k), self.image)

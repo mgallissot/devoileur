@@ -47,6 +47,9 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+# Media Foundation répète un avertissement par image manquée : inutile en console
+cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+
 from . import theme
 from .config import BENCH_FILE, read_bench_file, update_bench_file
 from .bench import CameraFrame, Sample
@@ -410,6 +413,20 @@ class MarkerSet:
 
     def reset(self) -> None:
         self.samples: dict[int, deque] = {}
+        self.prior: dict[int, float] = {}    # décalages mémorisés (séance précédente)
+
+    def load(self, offsets: dict[int, float]) -> None:
+        """Décalages mémorisés : utilisés tant que la séance ne les a pas réappris."""
+        self.prior = {int(k): float(v) % 360 for k, v in offsets.items() if int(k) != MARKER_WHEEL}
+
+    def learned(self) -> dict[int, float]:
+        """Décalages appris pendant cette séance (à mémoriser)."""
+        out = {}
+        for i in WHEEL_MARKERS:
+            s = self.samples.get(i)
+            if i != MARKER_WHEEL and s is not None and len(s) >= self.MIN_SAMPLES:
+                out[i] = self.offset(i)
+        return out
 
     def offset(self, marker_id: int) -> float | None:
         """Angle du marqueur dans le repère roue (0 pour l'ID 0), None si pas encore appris."""
@@ -417,7 +434,7 @@ class MarkerSet:
             return 0.0
         s = self.samples.get(marker_id)
         if s is None or len(s) < self.MIN_SAMPLES:
-            return None
+            return self.prior.get(marker_id)
         ref = s[-1]   # médiane circulaire autour d'une valeur de référence
         return (ref + float(np.median(wrap180(np.array(s) - ref)))) % 360
 
@@ -426,39 +443,49 @@ class MarkerSet:
         return [i for i in WHEEL_MARKERS if self.offset(i) is not None]
 
     @staticmethod
-    def snap(rel_deg: float, n_spokes: int, rule: str = "libre") -> tuple[int, float]:
-        """Rayon sur lequel est collé un marqueur à ``rel_deg`` du rayon 01.
+    def snap(rel_deg: float, n_spokes: int) -> tuple[int, float]:
+        """Rayon le plus proche d'un marqueur vu à ``rel_deg`` du rayon 01.
 
-        Les rayons alternent gauche / droite : un marqueur sur un rayon du côté
-        opposé au rayon 01 est forcément à un nombre **impair** de rayons.
-        ``rule`` : « oppose » (impair), « meme » (pair) ou « libre » (le plus
-        proche). Renvoie (index du rayon, écart en espacements de rayon).
+        Renvoie (index du rayon, écart en espacements de rayon, dans [-0,5 ; 0,5]).
         """
         k = (rel_deg % 360.0) / (360.0 / n_spokes)
         base = int(round(k))
-        if rule in ("oppose", "meme"):
-            want = 1 if rule == "oppose" else 0
-            if base % 2 != want:
-                base = base + 1 if k > base else base - 1
-        return base % n_spokes, float(k - base if abs(k - base) <= n_spokes / 2 else k - base - n_spokes)
+        return base % n_spokes, float(k - base)
 
-    def wheel_angle(self, angles: dict[int, float]) -> float | None:
-        """Angle monde du rayon 01 à partir des marqueurs vus sur une image."""
-        if MARKER_WHEEL in angles:
-            a0 = angles[MARKER_WHEEL]
-            for i, a in angles.items():
-                if i != MARKER_WHEEL:
-                    self.samples.setdefault(i, deque(maxlen=60)).append(
-                        float(wrap180(a - a0)) % 360)
-        estimates = [(a - self.offset(i)) % 360 for i, a in angles.items()
-                     if self.offset(i) is not None]
-        if not estimates:
-            return None
-        # vote : on garde le plus grand groupe d'estimations concordantes
-        # (une moyenne serait faussée par une seule fausse détection)
+    def _vote(self, estimates: list[float]) -> float:
+        """Plus grand groupe d'estimations concordantes, moyenné (une simple moyenne
+        serait faussée par une seule fausse détection)."""
         groups = [[e for e in estimates if abs(float(wrap180(e - ref))) <= self.MAX_RESIDUAL_DEG]
                   for ref in estimates]
         return circular_mean(max(groups, key=len))
+
+    def wheel_angle(self, angles: dict[int, float]) -> float | None:
+        """Angle monde du rayon 01 à partir des marqueurs vus sur une image.
+
+        Chaque marqueur dont le décalage est connu donne une estimation ; on vote.
+        Apprentissage des décalages : par rapport à l'ID 0 quand il est visible
+        (origine exacte), sinon par rapport aux **autres marqueurs déjà connus**
+        visibles sur la même image. Un marqueur jamais vu en même temps que
+        l'ID 0 s'apprend ainsi de proche en proche.
+        """
+        # un seul appel à offset() par marqueur : l'interface peut réinitialiser
+        # les échantillons entre deux appels (thread caméra ≠ thread Qt)
+        offsets = {i: self.offset(i) for i in angles}
+        est = {i: (a - off) % 360 for i, a in angles.items() if (off := offsets[i]) is not None}
+        for i, a in angles.items():
+            if i == MARKER_WHEEL:
+                continue
+            if MARKER_WHEEL in angles:
+                ref = angles[MARKER_WHEEL]
+            else:
+                others = [e for j, e in est.items() if j != i]
+                if not others:
+                    continue
+                ref = self._vote(others)
+            self.samples.setdefault(i, deque(maxlen=60)).append(float(wrap180(a - ref)) % 360)
+        if not est:
+            return None
+        return self._vote(list(est.values()))
 
 
 class RingOdometry:
@@ -623,7 +650,10 @@ class CameraWorker(threading.Thread):
             self._calibrate(gray)
             corners, ids, _ = detector.detectMarkers(gray)
             dets = self._filter(corners, ids)
-            self._use_markers(t, dets, gray)
+            try:
+                self._use_markers(t, dets, gray)
+            except Exception as exc:   # une image ratée ne doit pas tuer la caméra
+                print(f"caméra : image ignorée ({exc!r})", flush=True)
             with self.lock:
                 self.latest = (t, frame, dets)
             self.processing_ms = 0.9 * self.processing_ms + 100 * (time.perf_counter() - t)
@@ -643,12 +673,17 @@ class CameraWorker(threading.Thread):
           plusieurs degrés en rotation. Repli sur arrivée − ``FALLBACK_LATENCY_S``.
         """
         lats = deque(maxlen=60)
+        last_ok = time.perf_counter()
         while not self._stop.is_set():
             ok, frame = cap.read()
             if not ok:
+                if time.perf_counter() - last_ok > 3.0:
+                    self.error = "webcam sans image (occupée par un autre programme ?)"
                 time.sleep(0.01)
                 continue
-            now = time.perf_counter()
+            last_ok = now = time.perf_counter()
+            if self.error.startswith("webcam sans image"):
+                self.error = ""
             t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
             if 0.0 <= now - t <= 1.0:
                 lats.append(now - t)
@@ -806,7 +841,6 @@ class HardwareConfig:
     sensor_lag_s: float = 0.25        # retard du lissage du firmware v1
     raw_lag_s: float = 0.006          # firmware v2 : milieu de la mesure (~5 ms) avant l'horodatage
     sensor_angle: float | None = None # imposée (--capteurs-angle) : l'ID 1 n'est pas recherché
-    marker_rule: str = "libre"        # ID 2-4 sur des rayons : « oppose » / « meme » côté que l'ID 0
 
 
 class RealBench:
@@ -834,6 +868,13 @@ class RealBench:
         # décalage ID 0 → axe du rayon 01, mesuré sur la grille des rayons de l'image
         self.grid_delta = 0.0
         self.grid_locked = False
+        # rayon de chaque marqueur, indiqué par l'opérateur : {ID : n° affiché}
+        self.marker_spokes: dict[int, int] = {
+            int(k): int(v) for k, v in read_bench_file().get("reperes_rayons", {}).items()}
+        # décalages des marqueurs ID 2-4 appris lors des séances précédentes (même roue)
+        self.camera.markers.load(read_bench_file().get("decalages_reperes", {}))
+        self._saved_offsets: dict[int, float] = {}
+        self._next_save = time.perf_counter() + self.SAVE_EVERY_S
         self._sensors_reported = False
         self.messages: list[str] = []
 
@@ -868,6 +909,25 @@ class RealBench:
             self.messages.append(f"# CAPTEURS {lock.angle:.1f} {lock.source}")
         self._sensors_reported = lock.locked
 
+    SAVE_EVERY_S = 20.0      # mémorisation des décalages de marqueurs appris
+
+    def save_marker_offsets(self) -> None:
+        """Mémorise les décalages appris (s'ils ont changé de plus de 0,2°)."""
+        learned = self.camera.markers.learned()
+        if not learned:
+            return
+        same = (learned.keys() == self._saved_offsets.keys() and
+                all(abs(float(wrap180(learned[i] - self._saved_offsets[i]))) < 0.2 for i in learned))
+        if not same:
+            stored = {int(k): v for k, v in read_bench_file().get("decalages_reperes", {}).items()}
+            stored.update(learned)
+            update_bench_file(decalages_reperes={str(k): round(v, 2) for k, v in sorted(stored.items())})
+            self._saved_offsets = dict(learned)
+
+    def spokes_changed(self) -> None:
+        """Nombre de rayons modifié : la grille des rayons est à recaler."""
+        self.grid_delta, self.grid_locked = 0.0, False
+
     GRID_MIN_FRAMES = 20
     GRID_MIN_STRENGTH = 4.0
 
@@ -886,6 +946,9 @@ class RealBench:
     def poll(self, dt: float, mode: str, target: float | None) -> list[Sample]:
         self._sync_camera()
         now = time.perf_counter()
+        if now >= self._next_save:
+            self._next_save = now + self.SAVE_EVERY_S
+            self.save_marker_offsets()
         ang = self.tracker.angle_at(now)            # extrapolé jusqu'à maintenant
         self.tracked = ang is not None
         if ang is not None:
@@ -903,7 +966,8 @@ class RealBench:
                 for v, p in zip(tiles, self._shown or tiles))
             self._shown = self.tile_values
             ts = t - (self.cfg.raw_lag_s if self.serial.raw_format else self.cfg.sensor_lag_s)
-            self._pending.append((ts, lat, rad))
+            gd = (tiles[0], tiles[1]) if self.serial.raw_format else (None, None)
+            self._pending.append((ts, lat, rad, *gd))
         return self._release(now)
 
     def _release(self, now: float) -> list[Sample]:
@@ -920,7 +984,7 @@ class RealBench:
         last_t = tr.points[-1][0] if tr.points else None
         out = []
         while self._pending:
-            ts, lat, rad = self._pending[0]
+            ts, lat, rad, g, d = self._pending[0]
             # l'image prise après la mesure n'est pas encore traitée (~150 ms) :
             # on l'attend pour interpoler l'angle plutôt que l'extrapoler
             wait_frame = last_t is not None and ts > last_t and now - ts < self.FRAME_WAIT_S
@@ -932,7 +996,7 @@ class RealBench:
             phi = None if a is None else (self.geom.sensor_angle_deg - a) % 360
             sdt = 0.0 if self._last_t is None else ts - self._last_t
             self._last_t = ts
-            out.append(Sample(lat, rad, phi, abs(tr.speed_at(ts)), sdt))
+            out.append(Sample(lat, rad, phi, abs(tr.speed_at(ts)), sdt, g, d))
         return out
 
     def camera_frame(self, fps: float) -> CameraFrame | None:
@@ -982,7 +1046,9 @@ class RealBench:
 
     def new_wheel(self) -> None:
         self.camera.spokes.reset()
-        self.camera.markers.reset()
+        self.camera.markers.reset()          # oublie aussi les décalages mémorisés
+        self._saved_offsets = {}
+        update_bench_file(decalages_reperes={})
         self.grid_delta, self.grid_locked = 0.0, False
 
     @property
@@ -996,29 +1062,62 @@ class RealBench:
             return "lost"
         return "odo" if self.camera.dead_reckoning else "marker"
 
-    @property
-    def wheel_markers(self) -> dict[int, tuple[float, bool]]:
-        """{ID : (angle dans le repère roue, visible maintenant)} des marqueurs de roue connus.
+    def set_marker_spoke(self, marker_id: int, number: int | None) -> None:
+        """L'opérateur indique le rayon (n° affiché) d'un marqueur ; None = automatique."""
+        if number is None:
+            self.marker_spokes.pop(marker_id, None)
+        else:
+            self.marker_spokes[marker_id] = int(number)
+        update_bench_file(reperes_rayons={str(k): v for k, v in sorted(self.marker_spokes.items())})
 
-        Chaque marqueur est placé sur **son rayon** : nombre de rayons connu,
-        rayons alternés gauche / droite, et règle ``marker_rule`` (côté des
-        ID 2-4 par rapport à l'ID 0).
+    def marker_report(self) -> dict[int, dict]:
+        """État de chaque marqueur de roue, pour l'interface « Repères ».
+
+        * ``rel`` : angle mesuré par rapport à l'axe du rayon 01 (None : pas encore appris) ;
+        * ``seen`` : visible sur la dernière image ;
+        * ``auto`` : rayon le plus proche de la mesure (index interne) ;
+        * ``declared`` : n° de rayon indiqué par l'opérateur, ou None ;
+        * ``spoke`` : rayon retenu (indiqué, sinon ``auto``) ;
+        * ``gap`` : écart mesure − rayon retenu, en espacements (alerte au-delà de ±0,5).
         """
         latest = self.camera.latest
         seen = {i for i, _ in latest[2]} if latest else set()
         g = self.geom
+        sp = g.spoke_spacing_deg
         out = {}
         for i in WHEEL_MARKERS:
             off = self.camera.markers.offset(i)
-            if off is None:
-                continue
-            rel = (off - self.grid_delta) % 360          # par rapport à l'axe du rayon 01
+            rel = auto = gap = None
+            declared = None if i == MARKER_WHEEL else self.marker_spokes.get(i)
+            if off is not None:
+                rel = 0.0 if i == MARKER_WHEEL else (off - self.grid_delta) % 360
             if i == MARKER_WHEEL:
-                rel = 0.0
-            elif g.count_known:
-                spoke, _ = MarkerSet.snap(rel, g.n_spokes, self.cfg.marker_rule)
-                rel = spoke * g.spoke_spacing_deg
-            out[i] = (rel, i in seen)
+                auto = 0
+            elif rel is not None and g.count_known:
+                auto = MarkerSet.snap(rel, g.n_spokes)[0]
+            spoke = g.index_of_label(declared) if declared is not None else auto
+            if rel is not None and spoke is not None and g.count_known:
+                gap = float(wrap180(rel - spoke * sp)) / sp
+            out[i] = dict(rel=rel, seen=i in seen, auto=auto, declared=declared,
+                          spoke=spoke, gap=gap)
+        return out
+
+    @property
+    def wheel_markers(self) -> dict[int, tuple[float, bool]]:
+        """{ID : (angle dans le repère roue, visible maintenant)} des marqueurs de roue connus.
+
+        Chaque marqueur est placé sur **son rayon** : celui indiqué par
+        l'opérateur, sinon le plus proche de la mesure (nombre de rayons connu).
+        """
+        g = self.geom
+        out = {}
+        for i, m in self.marker_report().items():
+            if m["rel"] is None:
+                continue
+            rel = m["rel"]
+            if m["spoke"] is not None and g.count_known:     # sinon : position mesurée
+                rel = m["spoke"] * g.spoke_spacing_deg
+            out[i] = (rel, m["seen"])
         return out
 
     def fast_mapping(self, *_, **__):
@@ -1051,5 +1150,6 @@ class RealBench:
         return {"sensors": sensors, "camera": camera, "mode": ("banc réel", theme.TIGHTEN)}
 
     def close(self) -> None:
+        self.save_marker_offsets()
         self.serial.stop()
         self.camera.stop()

@@ -53,10 +53,13 @@ l'API `ArucoDetector`) et pyserial.
     temps que l'ID 0.
   * L'angle de la roue est la moyenne des marqueurs visibles qui
     s'accordent. Une fausse détection est donc écartée par vote.
-  * Chaque marqueur est **calé sur son rayon**. Le nombre de rayons est
-    connu, et les rayons alternent gauche/droite : un repère collé sur un
-    rayon du côté opposé à l'ID 0 est forcément à un nombre impair de
-    rayons. `--reperes oppose|meme|libre` (mémorisé) donne cette règle.
+  * Chaque marqueur est **calé sur son rayon**. Le bouton « Repères sur les
+    rayons… » ouvre une fenêtre où l'on indique le numéro du rayon de chaque
+    ID 2, 3, 4 (ou « auto » : le rayon le plus proche de la mesure). La
+    fenêtre montre aussi le rayon vu par la caméra, le côté (bride) qui
+    découle de l'alternance gauche/droite, et une alerte si le numéro
+    indiqué ne correspond pas à la mesure. Les numéros sont mémorisés dans
+    `~/.devoileur/banc.json`.
   * L'axe exact du rayon 01 est mesuré sur l'image : le profil le long de la
     jante, replié sur un espacement de rayon, montre où passent les rayons.
     Le marqueur n'est jamais collé pile sur l'axe du rayon ; l'écart est
@@ -106,12 +109,27 @@ une fondation élastique, et chaque rayon tendu agit comme un ressort.
   0,26 mm de voile et 0,16 mm de saut. L'effet latéral s'étale sur plusieurs
   rayons, avec un léger retour en sens inverse plus loin. L'effet radial est
   très local.
-* **Solveur** : le voile et le saut sont pesés chacun par sa tolérance. La
-  tension moyenne de chaque côté est conservée : il redistribue la tension
-  sans tendre ni détendre la roue. Il combine donc les deux côtés de
-  lui-même :
-  * une paire gauche + droite au même endroit corrige le saut ;
-  * serrer d'un côté et desserrer de l'autre corrige le voile.
+* **Solveur** : il corrige par **groupes de trois ou cinq rayons**, jamais
+  un rayon isolé. Un groupe est centré sur le défaut et symétrique : deux
+  rayons à même distance du centre reçoivent la même consigne. Trois rayons
+  pour un défaut court, cinq pour un défaut large.
+  * **Voile** : court +¼, −⅛, −⅛ ; large +⅛, −¼, +¼, −¼, +⅛ (ou l'inverse).
+    La jante se déplace sur le côté sans créer de saut.
+  * **Saut** : court +¼, +⅛, +⅛ ; large +⅛, +¼, +¼, +¼, +⅛. La jante
+    descend vers le moyeu (ou remonte) sans créer de voile.
+  * Au plus 12 rayons par tour, sans rayon commun entre groupes. Chaque ligne
+    de la liste indique son groupe (« groupe 2/3 · voile 24→20 (5 rayons) · centre »).
+  * Le voile et le saut sont pesés chacun par sa tolérance. La tension
+    moyenne de chaque côté est préservée autant que possible.
+* **Mode continu** (bouton du bandeau) : on serre / desserre **en faisant
+  tourner la roue**. Le profil est remesuré en permanence : chaque case de 2°
+  oublie ses anciens passages en ~3 s, donc l'effet d'un écrou apparaît en un
+  ou deux tours. Après le premier tour complet, une **référence** est prise
+  automatiquement (pointillés). « Nouvelle référence » ou le bouton du banc en
+  reprend une. Le bandeau donne voile et saut avant → maintenant, le plus
+  grand changement, et le changement au rayon qui passe sous les capteurs.
+  Roue arrêtée, rien ne s'efface. En quittant le mode, une nouvelle
+  cartographie est lancée.
 * **Filtrage** : on ne garde de la mesure que les déformées que des
   tensions de rayons peuvent produire. Le reste est affiché à part : bruit,
   reflets, et soudure ou choc de la jante. Un défaut local signalé dans le
@@ -125,6 +143,50 @@ une fondation élastique, et chaque rayon tendu agit comme un ressort.
   de toutes les consignes gauche/droite. Il se règle avec le bouton
   « Rayon 01 (ID 0) côté … ⇄ » ou `--rayon-repere`, et il est mémorisé.
   `--roue avant|arriere` donne la position des brides.
+* **Arrêt anticipé** : toutes les demi-tours, les corrections sont
+  recalculées. Si leur effet prévu ne bouge plus (à 15 % de la tolérance
+  près) sur deux contrôles de suite, la cartographie s'arrête. Le bouton
+  « Terminer maintenant » permet aussi de conclure à la main dès que toute
+  la jante a été vue.
+* **Largeur de jante** : gauche + droite est constant. Une mesure dont la
+  somme s'écarte nettement est écartée (un capteur s'est trompé), et le
+  capteur le plus bruité pèse moins dans le voile. Le journal donne le bruit
+  de chaque capteur à la fin de chaque cartographie.
+
+## Tensions des rayons (au son)
+
+Bouton « Tensions (au son)… ». On amène un rayon sous les capteurs, roue
+immobile, et on le pince entre la jante et le premier croisement. Le micro
+(celui de la webcam par défaut) entend la note et l'attribue au rayon que
+voit la caméra.
+
+* À longueur égale, la tension est proportionnelle à f². Chaque rayon est
+  donc comparé à la moyenne **de son côté**, sans tensiomètre (les deux
+  côtés d'une roue arrière n'ont pas la même tension).
+* Dès que la moitié des rayons est mesurée, le solveur cherche aussi à
+  ramener les tensions dans ±15 % (`tension_tolerance`). Un rayon à sa
+  tolérance de tension pèse autant qu'une jante à sa tolérance de voile.
+  Si les deux objectifs se contredisent (jante elle-même déformée), le
+  solveur fait un compromis.
+* Après chaque correction, l'écart de tension est mis à jour par le modèle
+  (ΔT par tour d'écrou / tension nominale `nominal_tension_n`), jusqu'à ce
+  que le rayon soit pincé de nouveau.
+* « Recalculer les corrections » refait le plan avec les tensions mesurées,
+  sur la dernière cartographie.
+* **Mesure guidée** : la fenêtre désigne le rayon à pincer (01, 02…). Un bip
+  confirme chaque note, un carillon valide le rayon (deux notes à ±1 %), puis
+  une voix annonce le suivant.
+* **Bruit de l'atelier** : profil de bruit appris en continu, attaques jugées
+  au-dessus de ce profil (150 Hz – 4 kHz), spectre blanchi (la raie de 120 Hz
+  de l'atelier disparaît), note exigée stable sur toute la fenêtre.
+* **Harmoniques** : un rayon est une tige raide, ses partiels sont un peu
+  au-dessus de k·f0 (f_k = k·f0·√((1 + B·k²)/(1 + B)), B de quelques %). La
+  note est retrouvée à partir de toute la série d'harmoniques, même si la
+  fondamentale est faible. Plage de notes plausible déduite de la longueur des
+  rayons (`spoke_length_mm`, 230 mm par défaut).
+* **Affichage** : rayons colorés par tension dans la vue 3D (violet = mou,
+  orange = tendu), couloir « Tension » sous le profil déroulé (prévu après
+  corrections en pointillés), tension avant → après sur chaque correction.
 
 ## Déroulé d'un dévoilage
 
@@ -171,13 +233,16 @@ capteurs. Un test vérifie que décaler les capteurs ne change pas le profil.
   positif signifie une bosse vers l'extérieur.
 * Les rayons 01, 03, 05… sont côté gauche et les rayons 02, 04, 06… côté droit.
 
-**Solveur** (`devoileur/solver.py`) : moindres carrés régularisés sur le voile
-et le saut à partir d'une matrice d'influence (gaussienne de largeur ~1,6
-espacement de rayons). Il se fait en deux passes pour ne garder que les
-**10 rayons les plus utiles**. Les résultats sont arrondis au **⅛ de tour**. Ce
-qu'il reste est traité à l'itération suivante. Sur les roues simulées (dont le
+**Solveur** (`devoileur/solver.py`) : moindres carrés sur le voile et le saut,
+avec pour inconnues les amplitudes de **groupes de trois ou cinq rayons** :
+pour chaque rayon central, quatre gestes : voile court (+1, −½, −½), saut court
+(+1, +½, +½), voile large (+½, −1, +1, −1, +½), saut large (+½, +1, +1, +1, +½). Les groupes sont choisis un à un (poursuite orthogonale) : à chaque fois,
+celui qui réduit le plus le défaut restant, sans rayon commun avec les
+précédents, puis tous les groupes retenus sont réajustés. On s'arrête à
+**12 rayons** au plus. Le centre est arrondi au ¼ de tour, les autres rayons
+tombent au ⅛. Ce qu'il reste est traité à l'itération suivante. Sur les roues simulées (dont le
 modèle diffère volontairement de celui du solveur), la roue passe sous
-0,5 mm de voile et 0,6 mm de saut en 2 à 4 itérations.
+0,5 mm de voile et 0,6 mm de saut en 2 à 5 itérations.
 
 ## Organisation du code
 
@@ -189,6 +254,8 @@ devoileur/
   model.py         géométrie de la roue, conventions, modèle d'influence
   mapping.py       cartographie angulaire multi-tours
   solver.py        calcul des corrections rayon par rayon
+  audio.py         micro et détection de la note d'un rayon pincé
+  tension.py       tensions relatives des rayons, suivies au fil des corrections
   simulator.py     banc virtuel (roue, capteurs, opérateur)
   vision.py        ArUco, calibration de l'image, caméra synthétique, webcam
   theme.py         palette, polices, feuille de style

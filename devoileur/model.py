@@ -93,6 +93,10 @@ class WheelGeometry:
             return "?"                # numéro inconnu tant que le nombre de rayons ne l'est pas
         return f"{(-spoke) % self.n_spokes + 1:02d}"
 
+    def index_of_label(self, number: int) -> int:
+        """Index interne du rayon affiché sous le n° ``number`` (inverse de :meth:`label`)."""
+        return (1 - int(number)) % self.n_spokes
+
 
 class InfluenceModel:
     """Effet d'un tour d'écrou de chaque rayon sur le profil de la jante."""

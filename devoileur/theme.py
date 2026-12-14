@@ -26,6 +26,8 @@ TIGHTEN = "#3fe0a0"     # serrer / OK
 LOOSEN = "#ff6b8b"      # desserrer / erreur
 WARN = "#ffd166"        # avertissement (vitesse...)
 NEUTRAL_RIM = "#d5dbe7"  # jante sans écart
+SLACK = "#a77bff"       # rayon trop mou
+TAUT = "#ff7a45"        # rayon trop tendu
 
 FONT_UI = "Segoe UI"
 FONT_NUM = "Bahnschrift"  # chiffres lisibles de loin, présent sous Windows
@@ -128,3 +130,12 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
 QToolTip {{ background: {SURFACE_3}; color: {TEXT}; border: 1px solid {BORDER}; padding: 6px; }}
 """
+
+
+def tension_color(dev: float, tol: float, alpha: int = 230) -> QColor:
+    """Couleur d'un écart de tension : gris dans la tolérance, violet (mou) ↔ orange (tendu)."""
+    t = min(abs(dev) / (2 * tol), 1.0) if tol > 0 else 1.0
+    base = QColor("#8f9ab0")
+    c = lerp_color(base, QColor(TAUT if dev > 0 else SLACK), t ** 0.8)
+    c.setAlpha(alpha)
+    return c

@@ -51,11 +51,30 @@ class Settings:
     min_samples_per_bin: int = 2
     precision_ratio: float = 8.0    # incertitude visée = tolérance / precision_ratio
 
+    # Arrêt anticipé : dès que l'effet prévu des corrections ne change plus
+    # (écart ≤ stable_fraction × tolérance) sur ``stable_checks`` contrôles
+    # successifs espacés de ``check_every_turns``, tourner davantage ne
+    # changerait rien → on s'arrête.
+    early_min_turns: float = 1.0
+    check_every_turns: float = 0.5
+    stable_checks: int = 2
+    stable_fraction: float = 0.15
+    early_precision_factor: float = 2.5   # garde-fou : incertitude ≤ 2,5 × la précision visée
+
     @property
     def precision_mm(self) -> tuple[float, float]:
         """Incertitude visée (voile, saut) en mm."""
         return (self.lat_tolerance_mm / self.precision_ratio,
                 self.rad_tolerance_mm / self.precision_ratio)
+
+    # Tensions des rayons (mesurées au son) : écart relatif toléré à la
+    # moyenne de son côté, et tension nominale du côté le plus tendu (N),
+    # qui sert à traduire un tour d'écrou en écart relatif.
+    tension_tolerance: float = 0.15
+    nominal_tension_n: float = 1000.0
+    min_tension_coverage: float = 0.5     # part des rayons mesurés pour en tenir compte
+    spoke_length_mm: float = 230.0        # longueur des rayons : plage de notes plausible
+    spoke_diameter_mm: float = 2.0
 
     # Pilotage des corrections.
     turn_quantum: float = 0.125     # plus petite action proposée : 1/8 de tour
@@ -63,4 +82,10 @@ class Settings:
     # on ne propose que cette fraction de la correction calculée.
     first_prudence: float = 0.7
     max_turns_per_spoke: float = 1.0
+
+    # Géométrie du banc (vue des capteurs à l'échelle) : écart entre les faces
+    # des capteurs gauche et droit, et largeur de la jante. Si
+    # écart − g − d ≠ largeur, les capteurs latéraux ont un décalage de mesure.
+    sensor_gap_mm: float = 78.0
+    rim_width_mm: float = 36.0
     align_tolerance_deg: float = 2.0

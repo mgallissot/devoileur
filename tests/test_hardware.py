@@ -108,15 +108,21 @@ class SensorLockTests(unittest.TestCase):
 
 
 class SpokeLayoutTests(unittest.TestCase):
-    def test_snap_respects_alternating_sides(self):
+    def test_snap_nearest_spoke(self):
         sp = 360 / 28
-        # 7,4 espacements : le plus proche est le rayon 7 ; côté opposé = impair → 7
-        self.assertEqual(MarkerSet.snap(7.4 * sp, 28, "oppose")[0], 7)
-        # 8,4 espacements : le plus proche serait 8 (même côté que l'ID 0) → 9 si côté opposé
-        self.assertEqual(MarkerSet.snap(8.4 * sp, 28, "libre")[0], 8)
-        self.assertEqual(MarkerSet.snap(8.4 * sp, 28, "oppose")[0], 9)
-        self.assertEqual(MarkerSet.snap(7.6 * sp, 28, "meme")[0], 8)
-        self.assertEqual(MarkerSet.snap(-0.6 * sp, 28, "oppose")[0], 27)   # juste avant le rayon 01
+        self.assertEqual(MarkerSet.snap(7.4 * sp, 28)[0], 7)
+        self.assertEqual(MarkerSet.snap(8.6 * sp, 28)[0], 9)
+        self.assertEqual(MarkerSet.snap(-0.3 * sp, 28)[0], 0)
+        self.assertEqual(MarkerSet.snap(-0.6 * sp, 28)[0], 27)   # juste avant le rayon 01
+        self.assertAlmostEqual(MarkerSet.snap(-0.6 * sp, 28)[1], 0.4)
+
+    def test_label_and_index_are_inverse(self):
+        from devoileur.model import WheelGeometry
+        g = WheelGeometry(n_spokes=32)
+        for i in range(32):
+            self.assertEqual(g.index_of_label(int(g.label(i))), i)
+        self.assertEqual(g.index_of_label(1), 0)
+        self.assertEqual(g.index_of_label(2), 31)     # n° 02 = premier rayon dans le sens horaire
 
     def test_grid_offset_finds_spoke_01_axis(self):
         from PyQt5.QtWidgets import QApplication
@@ -170,6 +176,33 @@ class MarkerSetTests(unittest.TestCase):
             ms.wheel_angle({0: rot, 3: (rot + 95) % 360})
         self.assertAlmostEqual(ms.offset(3), 95.0, places=6)
         self.assertAlmostEqual(ms.wheel_angle({3: 15.0}), 280.0, places=6)   # ID 0 masqué
+
+    def test_learns_from_other_markers_when_id0_hidden(self):
+        """ID 4 n'est jamais vu avec l'ID 0 : il s'apprend par l'ID 3, déjà connu."""
+        ms = MarkerSet()
+        for rot in range(0, 100, 10):          # ID 0 + ID 3 (à +95°)
+            ms.wheel_angle({0: rot, 3: (rot + 95) % 360})
+        self.assertIsNone(ms.offset(4))
+        for rot in range(200, 300, 10):        # ID 0 masqué : ID 3 + ID 4 (à +170°)
+            self.assertAlmostEqual(ms.wheel_angle({3: (rot + 95) % 360, 4: (rot + 170) % 360}),
+                                   rot, places=6)
+        self.assertAlmostEqual(ms.offset(4), 170.0, places=6)
+        self.assertAlmostEqual(ms.wheel_angle({4: 10.0}), 200.0, places=6)   # ID 4 seul
+
+    def test_remembered_offsets_until_relearned(self):
+        """Décalages de la séance précédente : utilisables dès la première image,
+        puis remplacés par ceux réappris ; oubliés pour une nouvelle roue."""
+        ms = MarkerSet()
+        ms.load({"3": 95.0, "0": 12.0})            # l'ID 0 reste l'origine
+        self.assertEqual(ms.offset(0), 0.0)
+        self.assertAlmostEqual(ms.wheel_angle({3: 15.0}), 280.0, places=6)
+        self.assertEqual(ms.learned(), {})
+        for rot in range(0, 100, 10):              # marqueur recollé : vraiment à +97°
+            ms.wheel_angle({0: rot, 3: (rot + 97) % 360})
+        self.assertAlmostEqual(ms.offset(3), 97.0, places=6)
+        self.assertAlmostEqual(ms.learned()[3], 97.0, places=6)
+        ms.reset()
+        self.assertIsNone(ms.offset(3))
 
     def test_rejects_inconsistent_detection(self):
         ms = MarkerSet()

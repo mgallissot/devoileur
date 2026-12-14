@@ -33,6 +33,8 @@ class Sample:
     phi: float | None       # angle roue sous les capteurs ; None = angle inconnu
     speed: float            # °/s (valeur absolue)
     dt: float               # temps écoulé depuis la mesure précédente
+    left: float | None = None    # distance brute du capteur gauche (mm), si disponible
+    right: float | None = None   # distance brute du capteur droit (mm)
 
 
 @dataclass
@@ -88,7 +90,7 @@ class SimBench:
             g, d, s = self.sim.read()
             self.tile_values = (g, d, s)
             out.append(Sample((g - d) / 2, -s, self.sim.phi_under_sensor(),
-                              abs(self.sim.speed), SAMPLE_DT))
+                              abs(self.sim.speed), SAMPLE_DT, g, d))
         return out
 
     def camera_frame(self, fps: float) -> CameraFrame:
@@ -122,7 +124,7 @@ class SimBench:
         for _ in range(int(turns * 360 / (speed * SAMPLE_DT))):
             self.sim.rot_deg = (self.sim.rot_deg + speed * SAMPLE_DT) % 360
             g, d, s = self.sim.read()
-            out.append(Sample((g - d) / 2, -s, self.sim.phi_under_sensor(), speed, SAMPLE_DT))
+            out.append(Sample((g - d) / 2, -s, self.sim.phi_under_sensor(), speed, SAMPLE_DT, g, d))
         return out
 
     def set_center(self, x: float, y: float) -> None:
@@ -135,6 +137,13 @@ class SimBench:
     @property
     def wheel_markers(self) -> dict[int, tuple[float, bool]]:
         return {MARKER_ID: (0.0, self.tracked)}
+
+    def marker_report(self) -> dict[int, dict]:
+        """Seul l'ID 0 existe dans la maquette."""
+        return {MARKER_ID: dict(rel=0.0, seen=self.tracked, auto=0, declared=None, spoke=0, gap=0.0)}
+
+    def set_marker_spoke(self, marker_id: int, number: int | None) -> None:
+        """Sans objet en simulation."""
 
     def status(self):
         return {"sensors": ("simulés · 50 Hz", theme.TIGHTEN),

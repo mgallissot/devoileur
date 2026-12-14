@@ -44,13 +44,18 @@ class Wheel3DView(QWidget):
         self.current: int | None = None
         self.markers: dict[int, tuple[float, bool]] = {0: (0.0, True)}
         self.color_scale_mm = 1.0
+        self.tension: np.ndarray | None = None    # écarts relatifs de tension (NaN = non mesuré)
+        self.tension_tol = 0.15
         self._drag = None
         self.setMinimumSize(420, 300)
         self.setCursor(Qt.OpenHandCursor)
 
     # --- API ------------------------------------------------------------------
-    def set_state(self, rot_deg, lat, rad, actions=None, done=None, current=None, markers=None):
-        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus."""
+    def set_state(self, rot_deg, lat, rad, actions=None, done=None, current=None, markers=None,
+                  tension=None, tension_tol=0.15):
+        """``markers`` : {ID : (angle repère roue, visible)} des marqueurs de roue connus ;
+        ``tension`` : écart relatif de tension de chaque rayon (NaN = non mesuré), ou None."""
+        self.tension, self.tension_tol = tension, tension_tol
         if markers:
             self.markers = markers
         self.rot_deg = rot_deg
@@ -173,6 +178,10 @@ class Wheel3DView(QWidget):
                     glow = QColor(col)
                     glow.setAlpha(70)
                     prims.append((depth - 0.1, "line", (ph, pr, glow, 9.0)))
+            elif self._has_tension(i):
+                d = float(self.tension[i])
+                col = theme.tension_color(d, self.tension_tol)
+                width = 1.3 + 1.7 * min(abs(d) / (2 * self.tension_tol), 1.0)
             else:
                 col = theme.qc("#8590a6", 150 if sides[i] < 0 else 110)
                 width = 1.2
@@ -332,8 +341,26 @@ class Wheel3DView(QWidget):
             p.setPen(QColor(theme.TEXT) if i == self.current else col)
             p.drawText(r, Qt.AlignCenter, g.label(i))
 
+    def _has_tension(self, i: int) -> bool:
+        t = self.tension
+        return t is not None and len(t) == self.geom.n_spokes and bool(np.isfinite(t[i]))
+
     def _draw_hud(self, p):
         w, h = self.width(), self.height()
+        if self.tension is not None and np.isfinite(self.tension).any():
+            # légende des tensions (couleur des rayons)
+            tb = QRectF(18, h - 78, 170, 7)
+            g2 = QLinearGradient(tb.topLeft(), tb.topRight())
+            for x, v in ((0, -2), (0.5, 0), (1, 2)):
+                g2.setColorAt(x, theme.tension_color(v * self.tension_tol, self.tension_tol, 255))
+            p.setPen(Qt.NoPen)
+            p.setBrush(g2)
+            p.drawRoundedRect(tb, 3.5, 3.5)
+            p.setFont(theme.font(10, QFont.DemiBold, spacing=0.8))
+            p.setPen(QColor(theme.TEXT_DIM))
+            tl = f"{self.tension_tol * 200:.0f} %"
+            p.drawText(QRectF(18, h - 98, 170, 16), Qt.AlignLeft, f"◂ MOU  {tl}")
+            p.drawText(QRectF(18, h - 98, 170, 16), Qt.AlignRight, f"{tl}  TENDU ▸")
         # légende de couleur
         bar = QRectF(18, h - 30, 170, 7)
         grad = QLinearGradient(bar.topLeft(), bar.topRight())
